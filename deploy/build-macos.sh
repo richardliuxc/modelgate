@@ -2,9 +2,16 @@
 # 构建 macOS 桌面端（Tauri 壳 + 内置 Node 运行时 + 服务端 + 控制台）
 #
 # 用法：
-#   ./deploy/build-macos.sh                 # 构建并装到 /Applications
+#   ./deploy/build-macos.sh                 # 构建、签名公证、装到 /Applications
 #   ./deploy/build-macos.sh --no-install    # 只出 dmg，不动 /Applications
+#   ./deploy/build-macos.sh --ad-hoc        # 强制本地 ad-hoc 签名、跳过公证（自测用）
 #   ./deploy/build-macos.sh --node /path/to/node   # 指定内置的 node 可执行文件
+#
+# 签名与公证：
+#   证书取钥匙串里的 Developer ID Application（可用 MODELGATE_SIGN_ID 覆盖），
+#   公证凭据走 notarytool 的 keychain profile（默认 framecut-notary，
+#   可用 MODELGATE_NOTARY_PROFILE 覆盖）。没有证书或凭据时自动退回 ad-hoc，
+#   产物照样能跑，只是首次打开要右键「打开」。
 #
 # 产物：build/ModelGate.dmg，中间件全部在临时目录，仓库里不会残留第二份 .app。
 set -euo pipefail
@@ -12,17 +19,30 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(node -p "require('${ROOT}/package.json').version" 2>/dev/null || echo 0.1.0)"
 INSTALL=1
+FORCE_ADHOC=0
 NODE_BIN=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-install) INSTALL=0; shift ;;
+    --ad-hoc) FORCE_ADHOC=1; shift ;;
     --node) NODE_BIN="$2"; shift 2 ;;
     *) echo "未知参数：$1"; exit 1 ;;
   esac
 done
+
+SIGN_ID="${MODELGATE_SIGN_ID:-Developer ID Application: Xiaochun Liu (56Y7EV57Z5)}"
+NOTARY_PROFILE="${MODELGATE_NOTARY_PROFILE:-framecut-notary}"
 [[ -z "$NODE_BIN" ]] && NODE_BIN="$(command -v node || true)"
 [[ -x "$NODE_BIN" ]] || { echo "找不到 node，可用 --node 指定"; exit 1; }
 export PATH="$(dirname "$NODE_BIN"):$PATH"
+
+SIGN=1
+if [[ "$FORCE_ADHOC" == "1" ]]; then
+  SIGN=0
+elif ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$SIGN_ID"; then
+  echo "!! 钥匙串里没有「${SIGN_ID}」，退回 ad-hoc 签名（不公证，首次打开需右键「打开」）"
+  SIGN=0
+fi
 
 STAGE="$(mktemp -d /tmp/modelgate-build.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -90,8 +110,30 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> 签名（本地 ad-hoc）"
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "ad-hoc 签名失败，忽略"
+echo "==> 签名"
+if [[ "$SIGN" == "1" ]]; then
+  # 自内向外签：先把内嵌的 node 运行时和任何原生模块签掉，再签整个 bundle。
+  # 不能用 --deep 一把梭：deep 会把 entitlement 无差别套到内层二进制上，
+  # node 的 JIT 权限和主程序的权限本来就不该一样。
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/deploy/node-entitlements.mac.plist" \
+    --sign "$SIGN_ID" "$APP/Contents/Resources/gateway/runtime/node"
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      *.node|*.dylib)
+        codesign --force --options runtime --timestamp \
+          --entitlements "$ROOT/deploy/node-entitlements.mac.plist" \
+          --sign "$SIGN_ID" "$f" >/dev/null ;;
+    esac
+  done < <(find "$APP/Contents/Resources" -type f -print0)
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/deploy/entitlements.mac.plist" \
+    --sign "$SIGN_ID" "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | sed 's/^/    /'
+  echo "    已用 Developer ID 签名（hardened runtime + 安全时间戳）"
+else
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "ad-hoc 签名失败，忽略"
+fi
 
 echo "==> 打 dmg"
 mkdir -p "$ROOT/build"
@@ -100,7 +142,17 @@ DMG_SRC="$STAGE/dmg"
 mkdir -p "$DMG_SRC"
 cp -R "$APP" "$DMG_SRC/"
 ln -s /Applications "$DMG_SRC/Applications"
-cat > "$DMG_SRC/安装说明.txt" <<'TXT'
+if [[ "$SIGN" == "1" ]]; then
+  cat > "$DMG_SRC/安装说明.txt" <<'TXT'
+把 ModelGate 拖到「应用程序」里，然后双击打开。
+
+安装包已签名并通过 Apple 公证，正常双击就能打开，不需要额外设置。
+
+打开后网关会常驻在菜单栏，关掉窗口不会停止网关；
+要彻底退出，用菜单栏图标里的「退出 ModelGate」。
+TXT
+else
+  cat > "$DMG_SRC/安装说明.txt" <<'TXT'
 把 ModelGate 拖到「应用程序」里，然后双击打开。
 
 首次打开如果提示「无法验证开发者」：右键点图标 → 打开 → 仍要打开（只需一次）。
@@ -108,7 +160,26 @@ cat > "$DMG_SRC/安装说明.txt" <<'TXT'
 打开后网关会常驻在菜单栏，关掉窗口不会停止网关；
 要彻底退出，用菜单栏图标里的「退出 ModelGate」。
 TXT
+fi
 hdiutil create -volname "ModelGate ${VERSION}" -srcfolder "$DMG_SRC" -ov -format UDZO -quiet "$ROOT/build/ModelGate.dmg"
+
+if [[ "$SIGN" == "1" ]]; then
+  echo "==> 签名 dmg 并提交公证（profile: ${NOTARY_PROFILE}）"
+  codesign --force --timestamp --sign "$SIGN_ID" "$ROOT/build/ModelGate.dmg"
+  NOTARY_LOG="$STAGE/notary.log"
+  if ! xcrun notarytool submit "$ROOT/build/ModelGate.dmg" \
+        --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$NOTARY_LOG" | sed 's/^/    /'; then
+    echo "!! notarytool 提交失败，检查凭据：xcrun notarytool history --keychain-profile $NOTARY_PROFILE"
+    exit 1
+  fi
+  if ! grep -q "status: Accepted" "$NOTARY_LOG"; then
+    echo "!! 公证未通过（见上），dmg 已生成但未 staple。"
+    exit 1
+  fi
+  xcrun stapler staple "$ROOT/build/ModelGate.dmg" | sed 's/^/    /'
+  xcrun stapler validate "$ROOT/build/ModelGate.dmg" | sed 's/^/    /'
+  spctl -a -vv -t open --context context:primary-signature "$ROOT/build/ModelGate.dmg" 2>&1 | sed 's/^/    spctl: /'
+fi
 
 if [[ "$INSTALL" == "1" ]]; then
   echo "==> 安装到 /Applications"
@@ -117,9 +188,12 @@ if [[ "$INSTALL" == "1" ]]; then
   sleep 1
   rm -rf /Applications/ModelGate.app
   ditto "$APP" /Applications/ModelGate.app
+  # 把公证票据钉到安装副本上，之后断网启动也不会被 Gatekeeper 拦
+  [[ "$SIGN" == "1" ]] && xcrun stapler staple /Applications/ModelGate.app >/dev/null 2>&1 || true
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/ModelGate.app 2>/dev/null || true
 fi
 
 echo "完成："
 echo "  $(du -h "$ROOT/build/ModelGate.dmg" | cut -f1)  $ROOT/build/ModelGate.dmg"
 [[ "$INSTALL" == "1" ]] && echo "  $(du -sh /Applications/ModelGate.app | cut -f1)  /Applications/ModelGate.app"
+[[ "$SIGN" == "1" ]] && echo "  签名：Developer ID · 已公证 · 已 staple" || echo "  签名：ad-hoc（未公证）"
