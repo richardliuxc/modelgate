@@ -1,6 +1,6 @@
 {
   "name": "model-gateway",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "description": "ModelGate · 自建模型网关（上游通道 / 对外 Key / 模型映射 / OSS / SQLite，内置图形化控制台）",
   "license": "MIT",

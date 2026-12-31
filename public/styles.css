@@ -682,3 +682,57 @@ table.data tr.picked td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
   .menu-toggle { display: inline-flex !important; }
 }
 .menu-toggle { display: none; }
+
+/* 模型库分档计数 + 待确认提示条 */
+.seg-count { font-style: normal; margin-left: 5px; font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.segmented button[data-alert] .seg-count { color: var(--accent-2); font-weight: 600; }
+.segmented button.on .seg-count { color: var(--text-2); }
+.hint-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 12px; padding: 9px 12px; border-radius: 11px;
+  border: 1px solid rgba(232, 163, 61, 0.24); background: rgba(232, 163, 61, 0.07);
+  font-size: 12.5px; line-height: 1.6; color: var(--text-2);
+}
+.hint-bar[hidden] { display: none; }
+.hint-bar b { color: var(--accent-2); }
+
+/* 批量定价：最终价 + 命中范围预览 */
+.price-final {
+  display: flex; align-items: center; height: 36px; padding: 0 11px;
+  border: 1px solid var(--line-strong); border-radius: 9px;
+  background: rgba(6, 7, 9, 0.65); font-family: var(--mono); font-size: 13px; color: var(--accent-2);
+}
+.range-preview {
+  margin: 12px 0 6px; padding: 9px 12px; border-radius: 9px;
+  border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03);
+  font-size: 12px; line-height: 1.7; color: var(--text-2);
+}
+.range-preview.warn { border-color: rgba(232, 163, 61, 0.36); background: rgba(232, 163, 61, 0.09); color: var(--accent-2); }
+.range-preview b { color: var(--accent-2); }
+.range-preview .mono { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+
+/* 密钥弹窗里的选模型面板：搜索 + 分组吸顶 + 已停用标注 */
+.pick-box { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.pick-tools {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border-bottom: 1px solid var(--line); background: rgba(255, 255, 255, 0.02);
+}
+.pick-tools .ico { display: flex; color: var(--text-3); }
+.pick-tools .input { height: 30px; flex: 1; min-width: 0; }
+.pick-count { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+.pick-box .pick-list { max-height: 260px; overflow: auto; border: 0; border-radius: 0; }
+/* display:flex / block 会盖掉 hidden 属性，搜索过滤必须显式声明 */
+.pick-box .pick-row[hidden], .pick-box .pick-group[hidden], .pick-box .pick-empty[hidden] { display: none !important; }
+.pick-head {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+  font-size: 11.5px; color: var(--text-3);
+  background: rgba(13, 15, 19, 0.97); border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(6px);
+}
+.pick-head i { font-style: normal; color: var(--text-2); }
+.pick-head em { font-style: normal; margin-left: 6px; color: var(--accent-2); }
+.pick-row.off { opacity: 0.58; }
+.pick-row.off .name { text-decoration: line-through; text-decoration-color: rgba(214, 128, 96, 0.6); }
+.pick-row.off .tag { border-color: rgba(214, 128, 96, 0.4); color: #d98a6c; }
+.pick-empty { padding: 18px 12px; font-size: 12px; color: var(--text-3); text-align: center; }

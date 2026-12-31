@@ -1,4 +1,4 @@
-import { api, icon, esc, toast, modal, confirmDialog, copyText, fmtInt, fmtDate, timeAgo } from '../core.js';
+import { api, icon, esc, toast, modal, confirmDialog, copyText, fmtInt, fmtDate, timeAgo, KIND_LABEL, MODEL_KINDS } from '../core.js';
 
 export default async function render(el, ctx) {
   const [{ keys }, { models }] = await Promise.all([api('/admin/api/keys'), api('/admin/api/models')]);
@@ -103,27 +103,111 @@ function keyCard(k) {
   </div>`;
 }
 
+/* 选模型：模型一多纯滚动找不着，这里给搜索 + 分组吸顶 + 分组全选，
+   已停用的模型也标出来——白名单里挂着停用模型，对外其实调不通 */
 function modelsPicker(models, selected) {
-  const groups = ['chat', 'image', 'video'];
-  return `<div class="pick-list" style="max-height:200px">
-    ${groups
-      .map((kind) => {
-        const list = models.filter((m) => m.kind === kind);
-        if (!list.length) return '';
-        return `<div style="padding:7px 12px;font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:var(--text-3);border-bottom:1px solid var(--line);background:rgba(255,255,255,.02)">${kind === 'chat' ? '对话' : kind === 'image' ? '图像' : '视频'}</div>
-          ${list
-            .map(
-              (m) => `<label class="pick-row" style="cursor:pointer">
-                <input type="checkbox" data-model="${esc(m.alias)}" ${selected.includes(m.alias) ? 'checked' : ''} />
-                <span class="name">${esc(m.alias)}</span>
-                <span class="spacer"></span>
-                <span class="tag">${esc(m.provider_name)}</span>
-              </label>`,
-            )
-            .join('')}`;
-      })
-      .join('')}
+  const groups = MODEL_KINDS.map((kind) => ({ kind, list: models.filter((m) => m.kind === kind) })).filter(
+    (g) => g.list.length,
+  );
+  return `<div class="pick-box">
+    <div class="pick-tools">
+      <span class="ico">${icon('search')}</span>
+      <input class="input" id="pick-search" placeholder="搜模型名 / 上游通道" />
+      <span class="pick-count" id="pick-count">已选 0 个</span>
+      <button class="btn xs" type="button" id="pick-clear">清空</button>
+    </div>
+    <div class="pick-list" id="pick-list">
+      ${groups
+        .map((g) => {
+          const off = g.list.filter((m) => !m.enabled).length;
+          return `<div class="pick-group" data-group="${g.kind}">
+            <div class="pick-head">
+              <span>${KIND_LABEL[g.kind]} · <i>${g.list.length}</i>${off ? `<em>含 ${off} 个已停用</em>` : ''}</span>
+              <span class="spacer"></span>
+              <button class="btn xs" type="button" data-group-all="${g.kind}">全选本组</button>
+            </div>
+            ${g.list
+              .map(
+                (m) => `<label class="pick-row ${m.enabled ? '' : 'off'}" title="${
+                  m.enabled ? esc(m.upstream_name) : '模型库已停用该模型，对外暂不可用'
+                }">
+                  <input type="checkbox" data-model="${esc(m.alias)}" ${selected.includes(m.alias) ? 'checked' : ''} />
+                  <span class="name">${esc(m.alias)}</span>
+                  ${m.enabled ? '' : '<span class="tag">已停用</span>'}
+                  <span class="spacer"></span>
+                  <span class="tag">${esc(m.provider_name)}</span>
+                </label>`,
+              )
+              .join('')}
+          </div>`;
+        })
+        .join('')}
+      <div class="pick-empty" hidden>没有匹配的模型，换个关键词试试。</div>
+    </div>
   </div>`;
+}
+
+/* 选模型面板的交互：搜索过滤、分组全选/反选、已选计数（含已停用提示） */
+function initPicker(panel) {
+  const list = panel.querySelector('#pick-list');
+  if (!list) return;
+  const countEl = panel.querySelector('#pick-count');
+  const boxes = () => [...list.querySelectorAll('[data-model]')];
+
+  const disabledSelected = () =>
+    [...list.querySelectorAll('.pick-row.off')].filter((row) => row.querySelector('[data-model]').checked).length;
+
+  const sync = () => {
+    const on = boxes().filter((b) => b.checked).length;
+    const off = disabledSelected();
+    countEl.textContent = `已选 ${on} 个${off ? `（其中 ${off} 个已停用）` : ''}`;
+  };
+
+  panel.querySelector('#pick-search').addEventListener('input', (e) => {
+    const kw = e.target.value.trim().toLowerCase();
+    let visibleGroups = 0;
+    list.querySelectorAll('.pick-group').forEach((g) => {
+      let shown = 0;
+      g.querySelectorAll('.pick-row').forEach((row) => {
+        const name = row.querySelector('.name').textContent.toLowerCase();
+        const prov = row.querySelector('.tag:last-child').textContent.toLowerCase();
+        const hit = !kw || name.includes(kw) || prov.includes(kw);
+        row.hidden = !hit;
+        if (hit) shown += 1;
+      });
+      g.hidden = shown === 0;
+      if (shown) visibleGroups += 1;
+      /* 搜索时在分组头标出命中数量，避免和分组总数量混淆 */
+      const headTitle = g.querySelector('.pick-head > span:first-child');
+      if (headTitle) {
+        if (!headTitle.dataset.orig) headTitle.dataset.orig = headTitle.innerHTML;
+        headTitle.innerHTML = kw ? `${headTitle.dataset.orig.replace(/\s*·\s*匹配 \d+$/, '')} · 匹配 ${shown}` : headTitle.dataset.orig;
+      }
+      const all = g.querySelector('[data-group-all]');
+      if (all) all.textContent = '全选本组';
+    });
+    const empty = list.querySelector('.pick-empty');
+    if (empty) empty.hidden = visibleGroups > 0;
+  });
+
+  panel.querySelector('#pick-clear').addEventListener('click', () => {
+    boxes().forEach((b) => (b.checked = false));
+    sync();
+  });
+
+  list.querySelectorAll('[data-group-all]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const group = btn.closest('.pick-group');
+      const rows = [...group.querySelectorAll('.pick-row')].filter((row) => !row.hidden);
+      const allOn = rows.length && rows.every((row) => row.querySelector('[data-model]').checked);
+      rows.forEach((row) => (row.querySelector('[data-model]').checked = !allOn));
+      btn.textContent = allOn ? '全选本组' : '取消本组';
+      sync();
+    });
+  });
+
+  boxes().forEach((b) => b.addEventListener('change', sync));
+  sync();
 }
 
 function openCreate(models, ctx) {
@@ -159,6 +243,7 @@ function openCreate(models, ctx) {
            <button class="btn" data-close>取消</button>
            <button class="btn primary" data-save>签发</button>`,
     onMount(panel, close) {
+      initPicker(panel);
       panel.querySelector('[data-save]').addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         const name = panel.querySelector('[name=name]').value.trim();
@@ -233,11 +318,13 @@ function openEdit(k, models, ctx) {
         </div>
         <div class="field full">
           <label>可用模型</label>
+          <div class="hint" style="margin-bottom:6px">不勾选 = 可以使用全部已暴露模型；标「已停用」的模型在模型库里是关掉的，勾了对外也调不通。</div>
           ${modelsPicker(models, k.allowed)}
         </div>
       </div>`,
     foot: `<span class="left"></span><button class="btn" data-close>取消</button><button class="btn primary" data-save>保存</button>`,
     onMount(panel, close) {
+      initPicker(panel);
       panel.querySelector('[data-save]').addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;

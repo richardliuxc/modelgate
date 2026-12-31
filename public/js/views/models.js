@@ -12,15 +12,24 @@ export default async function render(el, ctx) {
 
   const kindOptions = ['all', ...MODEL_KINDS, PENDING];
 
+  /* 每个档位带计数：94 个模型时，光看标签不知道「待确认」里到底几个 */
+  const counts = { all: models.length, [PENDING]: 0 };
+  for (const k of MODEL_KINDS) counts[k] = 0;
+  for (const m of models) {
+    if (m.kind_confidence === 'none') counts[PENDING] += 1;
+    else if (counts[m.kind] !== undefined) counts[m.kind] += 1;
+  }
+  const tabLabel = (k) => (k === 'all' ? '全部' : k === PENDING ? '待确认' : KIND_LABEL[k]);
+
   el.innerHTML = `
     <div class="row" style="margin-bottom:16px;gap:10px;flex-wrap:wrap">
       <div class="segmented" id="kind-filter">
         ${kindOptions
           .map(
             (k) =>
-              `<button data-kind="${k}" class="${k === 'all' ? 'on' : ''}">${
-                k === 'all' ? '全部' : k === PENDING ? '待确认' : KIND_LABEL[k]
-              }</button>`,
+              `<button data-kind="${k}" class="${k === 'all' ? 'on' : ''}"${
+                k === PENDING && counts[PENDING] ? ' data-alert="1"' : ''
+              }>${tabLabel(k)}<i class="seg-count">${counts[k] || 0}</i></button>`,
           )
           .join('')}
       </div>
@@ -37,10 +46,18 @@ export default async function render(el, ctx) {
       <button class="btn" id="manual-add">${icon('plus')}手动登记</button>
     </div>
 
+    <div class="hint-bar" id="pending-bar" hidden>
+      <span id="pending-text"></span>
+      <span class="spacer"></span>
+      <button class="btn xs" id="pending-redict">按名字重新识别</button>
+      <button class="btn xs danger" id="pending-del">全部删除</button>
+    </div>
+
     <div class="bulk-bar" id="bulk-bar" hidden>
       <span class="bulk-count" id="bulk-count"></span>
       <button class="btn xs" data-bulk="enable">启用</button>
       <button class="btn xs" data-bulk="disable">停用</button>
+      <button class="btn xs" data-bulk="redetect">重新识别类型</button>
       <select class="select xs" id="bulk-kind">
         <option value="">改类型…</option>
         ${MODEL_KINDS.map((k) => `<option value="${k}">${KIND_LABEL[k]}</option>`).join('')}
@@ -82,6 +99,14 @@ export default async function render(el, ctx) {
   const draw = () => {
     const list = filtered();
     document.getElementById('model-count').textContent = `${list.length} / ${models.length} 个模型`;
+    const pendingBar = document.getElementById('pending-bar');
+    if (kindFilter === PENDING && counts[PENDING]) {
+      pendingBar.hidden = false;
+      document.getElementById('pending-text').innerHTML =
+        `这 <b>${counts[PENDING]}</b> 个模型的模态没认出来，先按对话落库。点「按名字重新识别」重判一遍，或直接在上面改类型。`;
+    } else {
+      pendingBar.hidden = true;
+    }
     const host = document.getElementById('model-table');
     if (!list.length) {
       host.innerHTML = `<div class="empty">${icon('cube')}<h3>没有匹配的模型</h3><p>去「上游通道」点“拉取模型”，或在这里手动登记一个。</p></div>`;
@@ -201,10 +226,42 @@ export default async function render(el, ctx) {
     draw();
   });
   document.getElementById('manual-add').addEventListener('click', () => manualAdd(providers, ctx));
-  document.getElementById('bulk-price').addEventListener('click', () => bulkPrice(providers, selected, ctx));
+  document.getElementById('bulk-price').addEventListener('click', () => bulkPrice(providers, models, selected, ctx));
   document.getElementById('bulk-clear').addEventListener('click', () => {
     selected.clear();
     draw();
+  });
+
+  /* 待确认的两个一键动作：只针对「没认出模态」的那些，不碰其它模型 */
+  const pendingIds = () => models.filter((m) => m.kind_confidence === 'none').map((m) => m.id);
+  document.getElementById('pending-redict').addEventListener('click', async () => {
+    const ids = pendingIds();
+    if (!ids.length) return;
+    try {
+      const res = await api('/admin/api/models/batch', { method: 'POST', body: { ids, action: 'redetect' } });
+      toast(res.pending ? `识别出 ${res.affected} 个，还有 ${res.pending} 个没认出来` : `已识别 ${res.affected} 个模型`);
+      ctx.refresh();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  document.getElementById('pending-del').addEventListener('click', async () => {
+    const ids = pendingIds();
+    if (!ids.length) return;
+    const okDel = await confirmDialog({
+      title: `删除 ${ids.length} 个待确认模型`,
+      message: '这些模型的名字里没认出模态，多为脏数据或非标准条目。删除后经过网关的请求会返回 model_not_found。',
+      confirmText: '删除',
+      danger: true,
+    });
+    if (!okDel) return;
+    try {
+      const res = await api('/admin/api/models/batch', { method: 'POST', body: { ids, action: 'delete' } });
+      toast(`已删除 ${res.affected} 个模型`);
+      ctx.refresh();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
   });
 
   /* 批量动作 */
@@ -224,7 +281,11 @@ export default async function render(el, ctx) {
       }
       try {
         const res = await api('/admin/api/models/batch', { method: 'POST', body: { ids, action } });
-        toast(`已处理 ${res.affected} 个模型`);
+        if (action === 'redetect') {
+          toast(res.pending ? `识别出 ${res.affected} 个，还有 ${res.pending} 个没认出来` : `已识别 ${res.affected} 个模型`);
+        } else {
+          toast(`已处理 ${res.affected} 个模型`);
+        }
         selected.clear();
         ctx.refresh();
       } catch (err) {
@@ -253,11 +314,14 @@ export default async function render(el, ctx) {
   draw();
 }
 
-/* 批量定价：勾选了就只改勾选的，没勾选可以按通道 + 名字前缀圈定 */
-function bulkPrice(providers, selected, ctx) {
+/* 批量定价：勾选了就只改勾选的，没勾选可以按通道 + 名字前缀圈定；
+   改之前先把命中范围干跑一遍回显，避免劈头改到整库 */
+function bulkPrice(providers, models, selected, ctx) {
+  const round2 = (n) => Math.round(n * 100) / 100;
   modal({
     title: '批量定价',
     sub: selected.size ? `将对已勾选的 ${selected.size} 个模型生效` : '没勾选模型时，按通道 + 名字前缀圈定范围',
+    wide: true,
     body: `
       <div class="form-grid">
         <div class="field">
@@ -272,30 +336,113 @@ function bulkPrice(providers, selected, ctx) {
           <input class="input mono" name="prefix" placeholder="如 Qwen/ 或 Pro/" />
         </div>
         <div class="field">
-          <label>输入单价（元 / 百万 token）</label>
-          <input class="input tnum" name="input_price" type="number" step="0.01" min="0" value="0" />
+          <label>基准输入单价（元 / 百万 token）</label>
+          <input class="input tnum" name="base_in" type="number" step="0.01" min="0" value="0" />
         </div>
         <div class="field">
-          <label>输出单价（元 / 百万 token）</label>
-          <input class="input tnum" name="output_price" type="number" step="0.01" min="0" value="0" />
+          <label>基准输出单价（元 / 百万 token）</label>
+          <input class="input tnum" name="base_out" type="number" step="0.01" min="0" value="0" />
+        </div>
+        <div class="field">
+          <label>上浮比例（%），0 = 按基准价</label>
+          <input class="input tnum" name="markup" type="number" step="1" value="0" />
+        </div>
+        <div class="field">
+          <label>最终单价</label>
+          <div class="price-final" id="price-final">¥0.00 / ¥0.00</div>
         </div>
       </div>
+      <div class="range-preview" id="range-preview">正在核对命中范围…</div>
       <div class="hint">单价只用于成本估算与统计展示，不会影响上游实际计费。</div>`,
     foot: `<span class="left"></span><button class="btn" data-close>取消</button><button class="btn primary" data-save>应用</button>`,
     onMount(panel, close) {
-      panel.querySelector('[data-save]').addEventListener('click', async (e) => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
+      const $ = (sel) => panel.querySelector(sel);
+      const preview = $('#range-preview');
+      const finalEl = $('#price-final');
+      let hits = null;
+      let timer = 0;
+
+      const computeFinal = () => {
+        const baseIn = Number($('[name=base_in]').value) || 0;
+        const baseOut = Number($('[name=base_out]').value) || 0;
+        const pct = Number($('[name=markup]').value) || 0;
+        return {
+          input: round2(baseIn * (1 + pct / 100)),
+          output: round2(baseOut * (1 + pct / 100)),
+        };
+      };
+      const paintFinal = () => {
+        const f = computeFinal();
+        finalEl.textContent = `¥${f.input.toFixed(2)} / ¥${f.output.toFixed(2)}`;
+      };
+
+      const paintRange = async () => {
+        const prefix = $('[name=prefix]').value.trim();
         const body = {
           action: 'price',
-          input_price: Number(panel.querySelector('[name=input_price]').value) || 0,
-          output_price: Number(panel.querySelector('[name=output_price]').value) || 0,
+          dry_run: true,
+          prefix,
         };
+        if (selected.size) body.ids = [...selected];
+        else body.provider_id = $('[name=provider_id]').value;
+        try {
+          const res = await api('/admin/api/models/batch', { method: 'POST', body });
+          hits = res;
+          const scope = selected.size
+            ? `你勾选的 <b>${selected.size}</b> 个模型${prefix ? `里，名字以 <span class="mono">${esc(prefix)}</span> 开头的` : ''}`
+            : `范围内${prefix ? `（名字以 <span class="mono">${esc(prefix)}</span> 开头）` : ''}`;
+          if (!res.affected) {
+            preview.className = 'range-preview warn';
+            preview.innerHTML = selected.size
+              ? `勾选的模型${prefix ? '里没有名字以该前缀开头的' : ''}，这次不会改动任何模型。`
+              : '当前范围没有命中任何模型，检查一下通道和前缀。';
+            return;
+          }
+          preview.className = res.affected > 20 ? 'range-preview warn' : 'range-preview';
+          preview.innerHTML = `将改动${scope} <b>${res.affected}</b> 个模型${
+            res.sample.length ? `：${res.sample.map((n) => `<span class="mono">${esc(n)}</span>`).join('、')}` : ''
+          }${res.affected > res.sample.length ? ' …' : ''}`;
+        } catch (err) {
+          preview.className = 'range-preview warn';
+          preview.textContent = err.message;
+        }
+      };
+
+      const schedule = () => {
+        clearTimeout(timer);
+        timer = setTimeout(paintRange, 220);
+      };
+
+      ['base_in', 'base_out', 'markup'].forEach((n) => $('[name=' + n + ']').addEventListener('input', paintFinal));
+      /* 勾选过模型时范围由勾选决定，通道筛选置灰避免误解 */
+      if (selected.size) {
+        const provSel = $('[name=provider_id]');
+        provSel.disabled = true;
+        provSel.title = '已勾选模型时按勾选范围生效';
+      }
+      $('[name=provider_id]').addEventListener('change', schedule);
+      $('[name=prefix]').addEventListener('input', schedule);
+      paintFinal();
+      paintRange();
+
+      panel.querySelector('[data-save]').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        if (hits && hits.affected > 20) {
+          const okBig = await confirmDialog({
+            title: `确认改动 ${hits.affected} 个模型`,
+            message: '这次范围不小，单价会被统一覆盖，确认后再执行。',
+            confirmText: '确认改动',
+          });
+          if (!okBig) return;
+        }
+        btn.disabled = true;
+        const f = computeFinal();
+        const body = { action: 'price', input_price: f.input, output_price: f.output };
+        body.prefix = $('[name=prefix]').value.trim();
         if (selected.size) {
           body.ids = [...selected];
         } else {
-          body.provider_id = panel.querySelector('[name=provider_id]').value;
-          body.prefix = panel.querySelector('[name=prefix]').value.trim();
+          body.provider_id = $('[name=provider_id]').value;
         }
         try {
           const res = await api('/admin/api/models/batch', { method: 'POST', body });

@@ -471,22 +471,44 @@ export function registerAdmin(router) {
     const action = String(body.action || '');
     const ids = Array.isArray(body.ids) ? body.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : [];
 
-    /* 批量定价支持按通道 + 名字前缀圈定范围，不必先勾选 */
+    /* 批量定价支持按通道 + 名字前缀圈定范围，不必先勾选；
+       勾选与前缀同时给出时，前缀在勾选范围内再收窄，保证预览与实际改动一致 */
     let targets = ids;
-    if (action === 'price' && !targets.length) {
+    if (action === 'price') {
       const prefix = String(body.prefix || '').trim();
-      const rows = q.all(
-        `SELECT id, upstream_name, alias FROM models
-          WHERE (? = '' OR provider_id = ?)
-            AND (? = '' OR alias LIKE ? OR upstream_name LIKE ?)`,
-        String(body.provider_id || ''),
-        String(body.provider_id || ''),
-        prefix,
-        `${prefix}%`,
-        `${prefix}%`,
-      );
-      targets = rows.map((r) => r.id);
+      if (!targets.length) {
+        const rows = q.all(
+          `SELECT id, upstream_name, alias FROM models
+            WHERE (? = '' OR provider_id = ?)
+              AND (? = '' OR alias LIKE ? OR upstream_name LIKE ?)`,
+          String(body.provider_id || ''),
+          String(body.provider_id || ''),
+          prefix,
+          `${prefix}%`,
+          `${prefix}%`,
+        );
+        targets = rows.map((r) => r.id);
+      } else if (prefix) {
+        const placeholders = targets.map(() => '?').join(', ');
+        const rows = q.all(
+          `SELECT id FROM models
+            WHERE id IN (${placeholders}) AND (alias LIKE ? OR upstream_name LIKE ?)`,
+          ...targets,
+          `${prefix}%`,
+          `${prefix}%`,
+        );
+        targets = rows.map((r) => r.id);
+      }
     }
+    /* 先干跑：按前缀批量定价最容易一改改到整库，这里先把命中范围回给界面确认。
+       干跑放在「有没有对象」的检查之前，命中 0 个也要正常回 affected: 0，不要报错。 */
+    if (body.dry_run) {
+      if (!targets.length) return ok(res, { affected: 0, sample: [] });
+      const placeholders = targets.map(() => '?').join(', ');
+      const rows = q.all(`SELECT alias FROM models WHERE id IN (${placeholders}) ORDER BY alias`, ...targets);
+      return ok(res, { affected: rows.length, sample: rows.slice(0, 8).map((r) => r.alias) });
+    }
+
     if (!targets.length) return fail(res, 400, '没有要处理的对象');
 
     const placeholders = targets.map(() => '?').join(', ');
@@ -501,6 +523,22 @@ export function registerAdmin(router) {
         String(body.kind),
         ...targets,
       );
+    } else if (action === 'redetect') {
+      /* 按名字重新判一次类型：待确认的模型不用手点，一次刷一遍 */
+      const rows = q.all(
+        `SELECT id, alias, upstream_name, provider_id FROM models WHERE id IN (${placeholders})`,
+        ...targets,
+      );
+      const providerKinds = new Map(q.all('SELECT id, kind FROM providers').map((p) => [p.id, p.kind]));
+      let recognized = 0;
+      let pending = 0;
+      for (const row of rows) {
+        const guess = suggestKind(row.upstream_name || row.alias, providerKinds.get(row.provider_id));
+        q.run('UPDATE models SET kind = ?, kind_confidence = ? WHERE id = ?', guess.kind, guess.confidence, row.id);
+        if (guess.confidence === 'none') pending += 1;
+        else recognized += 1;
+      }
+      return ok(res, { affected: recognized, pending });
     } else if (action === 'price') {
       q.run(
         `UPDATE models SET input_price = ?, output_price = ? WHERE id IN (${placeholders})`,
