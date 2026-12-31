@@ -86,7 +86,7 @@ CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
 
 /* ---------- 版本化迁移：新用户建库即最新，老用户按 version 逐步升级 ---------- */
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 function tableColumns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -112,6 +112,12 @@ function migrate() {
     addColumnIfMissing('providers', 'balance_checked', 'INTEGER');
     addColumnIfMissing('providers', 'balance_note', "TEXT NOT NULL DEFAULT ''");
     db.exec('PRAGMA user_version = 2');
+  }
+
+  /* v3：上游下线了余额接口的通道，记住「查不了」，界面就不再当故障报错 */
+  if (current < 3) {
+    addColumnIfMissing('providers', 'balance_unsupported', 'INTEGER NOT NULL DEFAULT 0');
+    db.exec('PRAGMA user_version = 3');
   }
 }
 

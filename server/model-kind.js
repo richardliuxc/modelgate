@@ -13,6 +13,17 @@ const RULES = [
   {
     kind: 'image',
     confidence: 'high',
+    /* 只有单独的 image / img / t2i 这种词才算，避免把 "imagegen-chat" 之类误伤以外的复合词漏掉 */
+    re: /(^|[/_.\-])(image|img|t2i|text2image|txt2img|draw|paint)($|[/_.\-\d])/i,
+  },
+  {
+    kind: 'video',
+    confidence: 'high',
+    re: /(^|[/_.\-])(video|t2v|i2v|text2video|img2video|animate)($|[/_.\-\d])/i,
+  },
+  {
+    kind: 'image',
+    confidence: 'high',
     // 出图模型：扩散/图像专用家族与厂商前缀
     re: /(^|[/_.-])(z[-_]?image|sd[-_]?3|sd[-_]?xl|sdxl|sd[-_]?1|stable[-_]?diffusion|flux|kolors|seedream|seededit|dall[-_]?e|gpt[-_]?image|imagen|qwen[-_]?image|hidream|janus|cogview|ideogram|recraft|midjourney|mj[-_]v|nano[-_]?banana|kandinsky|wuerstchen|playground[-_]?v\d|doubao[-_]?seedream|glm[-_]?image|hunyuan[-_]?image|ernie[-_]?(image|vil)|emergent|imagenet[-_]?style)/i,
   },
@@ -69,7 +80,7 @@ export function suggestKind(name, fallback = 'chat') {
       };
     }
   }
-  return { kind: fallback, confidence: 'none', reason: '' };
+  return { kind: fallback, confidence: 'none', reason: '没认出模态，先按对话处理（导入后可改）' };
 }
 
 /**

@@ -75,7 +75,9 @@ function providerCard(p) {
         <span class="tag ${p.kind === 'chat' ? 'blue' : p.kind === 'image' ? 'accent' : ''}">${icon(KIND_ICON[p.kind] || 'cube')}${KIND_LABEL[p.kind] || p.kind}</span>
       </div>
       <div class="row" style="gap:18px;font-size:12px;color:var(--text-3)">
-        <span>模型 <b style="color:var(--text-2)" class="tnum">${p.model_count}</b></span>
+        <span title="${p.model_count ? '' : '还没把上游模型导入模型库：点下面的「拉取模型」勾选后导入'}">模型 <b style="color:var(--text-2)" class="tnum">${p.model_count}</b>${
+          p.model_count ? '' : '<span class="muted" style="font-size:11px"> · 未导入</span>'
+        }</span>
         <span>延迟 <b style="color:var(--text-2)" class="tnum">${p.last_latency ? fmtMs(p.last_latency) : '—'}</b></span>
         <span>检测 <b style="color:var(--text-2)">${p.last_checked ? timeAgo(p.last_checked) : '—'}</b></span>
         <span>Key <b class="mono" style="color:var(--text-2)">${p.has_key ? esc(p.key_masked) : '未填'}</b></span>
@@ -84,15 +86,21 @@ function providerCard(p) {
         <span class="balance-label">${icon('wallet')}上游余额</span>
         ${balanceText(p)}
         <span class="spacer"></span>
-        <span class="small muted">${p.balance_checked ? timeAgo(p.balance_checked) : '未查询'}</span>
+        <span class="small muted" style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${
+          p.balance_unsupported ? '不支持查询' : p.balance_checked ? timeAgo(p.balance_checked) : '未查询'
+        }</span>
       </div>
       ${p.note ? `<div class="small muted" style="border-left:2px solid var(--line-strong);padding-left:9px">${esc(p.note)}</div>` : ''}
     </div>
     <div class="row" style="padding:10px 12px;border-top:1px solid var(--line);gap:8px">
       <button class="btn xs" data-act="test" data-id="${p.id}">${icon('refresh')}测试连通</button>
       <button class="btn xs" data-act="discover" data-id="${p.id}">${icon('cube')}拉取模型</button>
-      <button class="btn xs" data-act="balance" data-id="${p.id}">${icon('wallet')}查余额</button>
-      <span class="test-msg" data-test-msg="${p.id}"></span>
+      ${
+        p.balance_unsupported
+          ? ''
+          : `<button class="btn xs" data-act="balance" data-id="${p.id}">${icon('wallet')}查余额</button>`
+      }
+      <span class="test-msg" data-test-msg="${p.id}" title="${esc(p.balance_note || '')}"></span>
       <span class="spacer"></span>
       <button class="icon-btn" data-act="copy-url" data-id="${p.id}" title="复制 Base URL">${icon('copy')}</button>
       <button class="icon-btn" data-act="edit" data-id="${p.id}" title="编辑">${icon('edit')}</button>
@@ -124,8 +132,10 @@ async function refreshBalance(provider, btn, ctx) {
       if (slot) slot.innerHTML = `${icon('check')}余额 ${r.currency === 'USD' ? '$' : '¥'}${Number(r.amount).toFixed(2)}${r.detail ? ' · ' + esc(r.detail) : ''}`;
       await ctx.refresh();
     } else if (r.supported === false) {
-      if (slot) slot.className = 'test-msg';
-      if (slot) slot.innerHTML = `${icon('alert')}该厂商不支持查询，可在编辑里手动填写`;
+      if (slot) slot.className = 'test-msg muted';
+      if (slot) slot.innerHTML = `${icon('alert')}${esc(r.message || '该厂商不支持查询，可在编辑里手动填写')}`;
+      if (slot) slot.title = r.detail || r.message || '';
+      await ctx.refresh();
     } else {
       if (slot) slot.className = 'test-msg err';
       if (slot) slot.innerHTML = `${icon('alert')}${esc(r.message || '查询失败')}`;
@@ -497,7 +507,10 @@ async function openDiscover(provider, ctx) {
             body: { provider_id: provider.id, models: payload },
           });
           close();
-          toast(`已导入 ${res.added} 个模型${res.skipped ? `，跳过 ${res.skipped} 个重名` : ''}`);
+          const tally = {};
+          for (const item of payload) tally[item.kind] = (tally[item.kind] || 0) + 1;
+          const spread = MODEL_KINDS.filter((k) => tally[k]).map((k) => `${KIND_LABEL[k]} ${tally[k]}`).join(' · ');
+          toast(`已导入 ${res.added} 个模型${res.skipped ? `，跳过 ${res.skipped} 个重名` : ''}${spread ? `（${spread}）` : ''}`);
           await ctx.refresh();
         } catch (err) {
           toast(err.message, 'err', 4000);

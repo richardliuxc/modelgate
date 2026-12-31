@@ -306,6 +306,10 @@ export function registerAdmin(router) {
       assign('kind', String(body.kind));
     }
     if (body.note !== undefined) assign('note', String(body.note));
+    if (body.base_url !== undefined || (body.api_key !== undefined && body.api_key !== '')) {
+      /* 换了地址或 Key，之前的「查不了余额」结论作废，界面把「查余额」按钮放回来 */
+      assign('balance_unsupported', 0);
+    }
     if (body.balance_amount !== undefined) {
       /* 厂商没有余额接口时，允许手动维护一个数（界面上标「手动」） */
       assign('balance_amount', body.balance_amount === '' ? null : Number(body.balance_amount));
@@ -563,11 +567,19 @@ export function registerAdmin(router) {
     const result = await fetchBalance(row);
     if (result.ok) {
       q.run(
-        `UPDATE providers SET balance_amount = ?, balance_currency = ?, balance_checked = ?, balance_note = ? WHERE id = ?`,
+        `UPDATE providers SET balance_amount = ?, balance_currency = ?, balance_checked = ?, balance_note = ?, balance_unsupported = 0 WHERE id = ?`,
         result.amount,
         result.currency,
         Date.now(),
         result.detail || result.note || '',
+        row.id,
+      );
+    } else if (result.supported === false) {
+      /* 记下来：这台通道查不了余额，界面不再亮「查余额」按钮，也不当红色故障 */
+      q.run(
+        'UPDATE providers SET balance_checked = ?, balance_note = ?, balance_unsupported = 1 WHERE id = ?',
+        Date.now(),
+        result.message || '上游不支持余额查询',
         row.id,
       );
     } else {

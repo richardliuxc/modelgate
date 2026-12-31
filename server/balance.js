@@ -117,6 +117,18 @@ export async function fetchBalance(provider) {
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
     const text = await res.text();
     if (!res.ok) {
+      /* 404 / 410 / 405 基本就是「厂商下线了这个接口」，不是配置错了，也不该当故障报错 */
+      const gone = [404, 405, 410, 501].includes(res.status) || /deprecated|no longer available|not\s*supported|unsupported|下线|已废弃/i.test(text);
+      if (gone) {
+        return {
+          ok: false,
+          supported: false,
+          deprecated: true,
+          adapter: adapter.id,
+          message: `上游已下线余额接口（${res.status}），改为手动记录余额`,
+          detail: text.slice(0, 300),
+        };
+      }
       return { ok: false, supported: true, adapter: adapter.id, message: `余额接口返回 ${res.status}：${text.slice(0, 160)}` };
     }
     let data;
@@ -127,7 +139,7 @@ export async function fetchBalance(provider) {
     }
     const parsed = adapter.parse(data);
     if (!parsed || !Number.isFinite(parsed.amount)) {
-      return { ok: false, supported: true, adapter: adapter.id, message: '返回结构不认识，可能是厂商改了接口' };
+      return { ok: false, supported: true, adapter: adapter.id, message: '返回结构不认识，可能是厂商改了接口，可改用手动记录' };
     }
     return { ok: true, supported: true, adapter: adapter.id, ...parsed };
   } catch (err) {
