@@ -68,7 +68,7 @@ docker run -d --name modelgate \
   -p 127.0.0.1:8812:8812 \
   -v "$PWD/modelgate-data:/data" \
   --restart unless-stopped \
-  ghcr.io/OWNER/modelgate:latest
+  ghcr.io/richardliuxc/modelgate:latest
 ```
 
 或者用 compose（仓库里 `deploy/docker/docker-compose.yml`）：
@@ -94,7 +94,7 @@ cd modelgate && sudo bash install.sh
 要求 **Node.js 26+**（`node:sqlite` 需要），**不需要** `npm install`：
 
 ```bash
-git clone https://github.com/OWNER/modelgate.git
+git clone git@github.com:richardliuxc/modelgate.git
 cd modelgate
 node server/index.js           # 打开 http://127.0.0.1:8812
 ```

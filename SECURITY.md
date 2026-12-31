@@ -5,7 +5,6 @@
 请不要开公开 issue。用下面任一方式私下联系：
 
 - GitHub 的「Security → Report a vulnerability」私有报告
-- 邮件：security@example.com（改成你的地址）
 
 我们会在 3 个工作日内确认，并在修复发布后致谢（如果你愿意）。
 
