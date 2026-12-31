@@ -33,23 +33,30 @@ node_platform() {
 
 fetch_node() {
   local plat="$1" dir="$2"
+  # Node 官方只发布 Windows 的 zip，其余平台是 tar.gz
+  local ext="tar.gz"
+  [[ "$plat" == win-* ]] && ext="zip"
   local file="node-${NODE_VERSION}-${plat}"
-  local url="https://nodejs.org/dist/${NODE_VERSION}/${file}.tar.gz"
+  local url="https://nodejs.org/dist/${NODE_VERSION}/${file}.${ext}"
   local cache="$OUT/.cache"
   mkdir -p "$cache"
-  [[ -f "$cache/${file}.tar.gz" ]] || {
+  [[ -f "$cache/${file}.${ext}" ]] || {
     echo "==> 下载 $url"
-    curl -fsSL --retry 3 "$url" -o "$cache/${file}.tar.gz"
+    curl -fsSL --retry 3 "$url" -o "$cache/${file}.${ext}"
   }
-  curl -fsSL --retry 3 "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" -o "$cache/SHASUMS256.txt"
+  [[ -f "$cache/SHASUMS256.txt" ]] || curl -fsSL --retry 3 "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" -o "$cache/SHASUMS256.txt"
   local expect actual
-  expect="$(grep " ${file}.tar.gz$" "$cache/SHASUMS256.txt" | awk '{print $1}')"
-  actual="$(sha_cmd "$cache/${file}.tar.gz" | awk '{print $1}')"
-  [[ "$expect" == "$actual" ]] || { echo "校验失败：${file}"; exit 1; }
-  echo "==> 校验通过 ${file}"
-  tar -xzf "$cache/${file}.tar.gz" -C "$dir" --strip-components=2 "${file}/bin/node" 2>/dev/null \
-    || tar -xzf "$cache/${file}.tar.gz" -C "$dir" --strip-components=2 "${file}/node.exe"
-  if [[ -f "$dir/node" ]]; then mv "$dir/node" "$dir/runtime-node"; else mv "$dir/node.exe" "$dir/runtime-node"; fi
+  expect="$(grep " ${file}.${ext}$" "$cache/SHASUMS256.txt" | awk '{print $1}')"
+  actual="$(sha_cmd "$cache/${file}.${ext}" | awk '{print $1}')"
+  [[ -n "$expect" && "$expect" == "$actual" ]] || { echo "校验失败：${file}.${ext}"; exit 1; }
+  echo "==> 校验通过 ${file}.${ext}"
+  if [[ "$ext" == "zip" ]]; then
+    unzip -p "$cache/${file}.zip" "${file}/node.exe" > "$dir/runtime-node"
+  else
+    tar -xzf "$cache/${file}.tar.gz" -C "$dir" --strip-components=2 "${file}/bin/node" 2>/dev/null \
+      || tar -xzf "$cache/${file}.tar.gz" "${file}/bin/node" -O > "$dir/runtime-node"
+  fi
+  [[ -s "$dir/runtime-node" ]] || { echo "解压失败：$file"; exit 1; }
 }
 
 for target in "${targets[@]}"; do
