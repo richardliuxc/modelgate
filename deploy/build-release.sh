@@ -65,7 +65,22 @@ for target in "${targets[@]}"; do
   if [[ "$target" == "win-x64" ]]; then
     mv "$stage/runtime/runtime-node" "$stage/runtime/node.exe"
     cp -R "$ROOT/deploy/windows/." "$stage/"
-    (cd "$stage" && zip -qry "$OUT/modelgate-${VERSION}-${target}.zip" .)
+    zippath="$OUT/modelgate-${VERSION}-${target}.zip"
+    rm -f "$zippath"
+    # Git Bash 自带的 Windows 上没有 zip：依次退回 7z、PowerShell Compress-Archive
+    if command -v zip >/dev/null 2>&1; then
+      (cd "$stage" && zip -qry "$zippath" .)
+    elif [[ -x "/c/Program Files/7-Zip/7z.exe" ]]; then
+      (cd "$stage" && "/c/Program Files/7-Zip/7z.exe" a -tzip -bso0 -bsp0 "$zippath" .)
+    elif command -v powershell.exe >/dev/null 2>&1; then
+      winzip=
+      winzip="$(cygpath -w "$zippath")"
+      (cd "$stage" && powershell.exe -NoProfile -NonInteractive -Command \
+        "Compress-Archive -Path '*' -DestinationPath '$winzip' -Force")
+    else
+      echo "没有可用的 zip 工具（zip / 7z / PowerShell 都不可用）"; exit 1
+    fi
+    [[ -s "$zippath" ]] || { echo "打包失败：$zippath 为空"; exit 1; }
   else
     mv "$stage/runtime/runtime-node" "$stage/runtime/node"
     chmod +x "$stage/runtime/node"
