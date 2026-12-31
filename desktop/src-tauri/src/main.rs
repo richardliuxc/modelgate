@@ -1,0 +1,347 @@
+// ModelGate 桌面端（Tauri 2）
+//
+// 职责很窄，只做三件事：
+// 1. 在本机找一个空端口，把内置的 Node 网关拉起来（数据落在系统的应用数据目录）；
+// 2. 用系统 WebView 打开 http://127.0.0.1:<port> 的控制台；
+// 3. 常驻菜单栏，关窗口不退网关，托盘里能重开窗口 / 重启网关 / 退出。
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs::{File, OpenOptions};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+struct GatewayState {
+    child: Mutex<Option<Child>>,
+    port: Mutex<u16>,
+    data_dir: PathBuf,
+    gateway_dir: PathBuf,
+}
+
+/// 数据目录沿用「ModelGate」这个名字，和早期版本保持同一路径，升级不会丢配置
+fn data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/ModelGate");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("ModelGate");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
+        return base.join("modelgate");
+    }
+    #[allow(unreachable_code)]
+    std::env::temp_dir().join("ModelGate")
+}
+
+fn pick_port() -> u16 {
+    for port in 8812..8860u16 {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    8812
+}
+
+fn is_listening(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+fn resolve_gateway_dir(app: &tauri::AppHandle) -> PathBuf {
+    // 打包后：Contents/Resources/gateway；开发时：仓库根目录
+    if let Ok(resource) = app.path().resource_dir() {
+        let bundled = resource.join("gateway");
+        if bundled.join("server/index.js").exists() {
+            return bundled;
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for candidate in [cwd.join(".."), cwd.join("../.."), cwd.clone()] {
+            if candidate.join("server/index.js").exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn resolve_node(gateway_dir: &Path) -> PathBuf {
+    let bundled = gateway_dir.join("runtime/node");
+    if bundled.exists() {
+        return bundled;
+    }
+    PathBuf::from("node")
+}
+
+fn spawn_gateway(state: &GatewayState) -> Result<Child, String> {
+    let port = *state.port.lock().unwrap();
+    let log_path = state.data_dir.join("app.log");
+    let _ = std::fs::create_dir_all(&state.data_dir);
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("打不开日志 {e}"))?;
+    let log_err = File::options()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("打不开日志 {e}"))?;
+
+    let mut cmd = Command::new(resolve_node(&state.gateway_dir));
+    cmd.arg("server/index.js")
+        .current_dir(&state.gateway_dir)
+        .env("PORT", port.to_string())
+        .env("HOST", "127.0.0.1")
+        .env("GATEWAY_DATA_DIR", &state.data_dir)
+        .env("MODELGATE_DESKTOP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    cmd.spawn().map_err(|e| format!("启动 Node 运行时失败：{e}"))
+}
+
+fn wait_ready(port: u16, timeout: Duration) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if is_listening(port) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(180));
+    }
+    false
+}
+
+fn show_console(window: &WebviewWindow) {
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+fn open_path(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(path).status();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer").arg(path).status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(path).status();
+}
+
+fn copy_text(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+    }
+}
+
+fn restart_gateway(app: &tauri::AppHandle) {
+    let state = app.state::<GatewayState>();
+    {
+        let mut guard = state.child.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    match spawn_gateway(&state) {
+        Ok(child) => {
+            let port = *state.port.lock().unwrap();
+            *state.child.lock().unwrap() = Some(child);
+            if wait_ready(port, Duration::from_secs(25)) {
+                if let Some(window) = app.get_webview_window("main") {
+                    let url = format!("http://127.0.0.1:{port}/");
+                    if let Ok(parsed) = url.parse() {
+                        let _ = window.navigate(parsed);
+                    }
+                }
+            }
+        }
+        Err(err) => eprintln!("[modelgate] {err}"),
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let data_dir = data_dir();
+            std::fs::create_dir_all(&data_dir).ok();
+            let gateway_dir = resolve_gateway_dir(&handle);
+            let port = pick_port();
+
+            let state = GatewayState {
+                child: Mutex::new(None),
+                port: Mutex::new(port),
+                data_dir: data_dir.clone(),
+                gateway_dir,
+            };
+
+            /* 先开一个空白窗口，网关就绪后再跳转到控制台，避免用户看到一大片连接失败页 */
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse()?))
+                .title("ModelGate")
+                .inner_size(1320.0, 880.0)
+                .min_inner_size(980.0, 640.0)
+                .visible(false)
+                .build()?;
+
+            let window_for_close = window.clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    // 关窗口 = 收到菜单栏，网关继续跑
+                    api.prevent_close();
+                    let _ = window_for_close.hide();
+                }
+            });
+
+            match spawn_gateway(&state) {
+                Ok(child) => *state.child.lock().unwrap() = Some(child),
+                Err(err) => eprintln!("[modelgate] {err}"),
+            }
+            app.manage(state);
+
+            /* 托盘菜单 */
+            let open_item = MenuItem::with_id(app, "open", "打开控制台", true, None::<&str>)?;
+            let copy_item = MenuItem::with_id(app, "copy", "复制网关地址", true, None::<&str>)?;
+            let data_item = MenuItem::with_id(app, "data", "打开数据目录", true, None::<&str>)?;
+            let log_item = MenuItem::with_id(app, "log", "查看运行日志", true, None::<&str>)?;
+            let restart_item = MenuItem::with_id(app, "restart", "重启网关", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 ModelGate", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(
+                app,
+                &[&open_item, &copy_item, &sep1, &data_item, &log_item, &restart_item, &sep2, &quit_item],
+            )?;
+
+            /* 菜单栏图标单独一份：透明底 + 单色 M，模板图标才会随明暗主题自动反色 */
+            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+            let tray = TrayIconBuilder::with_id("modelgate-tray")
+                .icon(tray_icon)
+                .icon_as_template(true)
+                .tooltip("ModelGate · 模型网关")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            show_console(&win);
+                        }
+                    }
+                    "copy" => {
+                        let state = app.state::<GatewayState>();
+                        let port = *state.port.lock().unwrap();
+                        copy_text(&format!("http://127.0.0.1:{port}/v1"));
+                    }
+                    "data" => {
+                        let state = app.state::<GatewayState>();
+                        open_path(&state.data_dir);
+                    }
+                    "log" => {
+                        let state = app.state::<GatewayState>();
+                        open_path(&state.data_dir.join("app.log"));
+                    }
+                    "restart" => restart_gateway(app),
+                    "quit" => {
+                        let state = app.state::<GatewayState>();
+                        if let Some(mut child) = state.child.lock().unwrap().take() {
+                            let _ = child.kill();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, .. } = event {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            show_console(&win);
+                        }
+                    }
+                })
+                .build(app)?;
+
+            /* 后台等网关起来，再导航 + 显示窗口 */
+            let window_for_thread = window.clone();
+            let app_for_thread = handle.clone();
+            std::thread::spawn(move || {
+                if wait_ready(port, Duration::from_secs(30)) {
+                    let url = format!("http://127.0.0.1:{port}/");
+                    if let Ok(parsed) = url.parse() {
+                        let _ = window_for_thread.navigate(parsed);
+                    }
+                    show_console(&window_for_thread);
+                    /* 窗口标题带上实时端口，方便用户复制 */
+                    let _ = window_for_thread.set_title(&format!("ModelGate · 127.0.0.1:{port}"));
+                } else {
+                    let state = app_for_thread.state::<GatewayState>();
+                    let hint = format!(
+                        "网关没能在 30 秒内启动，日志在：{}",
+                        state.data_dir.join("app.log").display()
+                    );
+                    let _ = window_for_thread.set_title("ModelGate · 启动失败");
+                    let _ = window_for_thread.navigate(
+                        format!("data:text/html;charset=utf-8,{}", urlencoding(&hint)).parse().unwrap(),
+                    );
+                    show_console(&window_for_thread);
+                }
+            });
+
+            let _ = tray;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("启动 ModelGate 失败")
+        .run(|app, event| {
+            /* 点 Dock 图标 / 再次 open -a 时，把隐藏的窗口拉回来 */
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if let Some(win) = app.get_webview_window("main") {
+                    show_console(&win);
+                }
+            }
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<GatewayState>();
+                let killed = state.child.lock().unwrap().take();
+                if let Some(mut child) = killed {
+                    let _ = child.kill();
+                }
+            }
+        });
+}
+
+/// 极简 URL 编码，只用中文提示页，避免额外依赖
+fn urlencoding(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}

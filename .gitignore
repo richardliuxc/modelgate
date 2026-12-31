@@ -1,0 +1,11 @@
+node_modules/
+data/
+.secret
+.admin-pass
+*.log
+.DS_Store
+build/
+.playwright-mcp/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+deploy/docker/data/

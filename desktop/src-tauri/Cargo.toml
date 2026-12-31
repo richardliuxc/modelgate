@@ -1,0 +1,20 @@
+[package]
+name = "modelgate-desktop"
+version = "0.1.0"
+description = "ModelGate 桌面端：本地起一个小网关，界面用系统 WebView 打开本地控制台"
+authors = ["ModelGate contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,224 @@
+import { api, icon, esc, toast } from './core.js';
+import pageOverview from './views/overview.js';
+import pageProviders from './views/providers.js';
+import pageModels from './views/models.js';
+import pageKeys from './views/keys.js';
+import pageLogs from './views/logs.js';
+import pageSettings from './views/settings.js';
+import pageDocs from './views/docs.js';
+
+const app = document.getElementById('app');
+
+const state = {
+  meta: null,
+  route: 'overview',
+};
+
+const ROUTES = {
+  overview: { title: '概览', sub: '网关运行状态与今日用量', icon: 'gauge', group: '运行', render: pageOverview },
+  logs: { title: '请求日志', sub: '每一次调用的去向、耗时与消耗', icon: 'list', group: '运行', render: pageLogs },
+  providers: { title: '上游通道', sub: '接入国内外的对话、图像、视频模型服务', icon: 'server', group: '接入', render: pageProviders },
+  models: { title: '模型库', sub: '上游模型如何向上游、下游暴露', icon: 'cube', group: '接入', render: pageModels },
+  keys: { title: '对外密钥', sub: '发给应用或同事的 sk-gw Key 及额度', icon: 'key', group: '接入', render: pageKeys },
+  settings: { title: '设置', sub: '网关信息、对象存储与管理密码', icon: 'sliders', group: '系统', render: pageSettings },
+  docs: { title: '接入文档', sub: 'OpenAI 兼容调用示例', icon: 'book', group: '系统', render: pageDocs },
+};
+
+const GROUPS = ['运行', '接入', '系统'];
+
+function navHtml() {
+  return GROUPS.map((group) => {
+    const items = Object.entries(ROUTES)
+      .filter(([, r]) => r.group === group)
+      .map(
+        ([key, r]) => `<a class="nav-item" href="#/${key}" data-route="${key}">${icon(r.icon)}<span>${r.title}</span></a>`,
+      )
+      .join('');
+    return `<div class="nav-group"><div class="nav-label">${group}</div>${items}</div>`;
+  }).join('');
+}
+
+export function baseUrl() {
+  const pub = state.meta?.gateway?.public_base;
+  if (pub) return pub.replace(/\/+$/, '');
+  return `${location.protocol}//${location.host}`;
+}
+
+function shellHtml() {
+  const name = state.meta?.gateway?.name || 'ModelGate';
+  return `
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="18" height="18" viewBox="0 0 32 32"><path d="M9 23V10l7 7 7-7v13" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/></svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">${esc(name)}</span>
+          <span class="brand-sub">Model Gateway</span>
+        </div>
+      </div>
+      ${navHtml()}
+      <div class="sidebar-foot">
+        <div class="status-pill" id="side-status"><span class="dot ok"></span><span>网关运行中</span></div>
+        <div class="side-user">
+          <div class="avatar">AD</div>
+          <div>
+            <div style="font-weight:600">管理员</div>
+            <div class="small muted">v${esc(state.meta?.version || '')}</div>
+          </div>
+          <button class="icon-btn" id="btn-logout" title="退出登录">${icon('logout')}</button>
+        </div>
+      </div>
+    </aside>
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-toggle" id="menu-toggle">${icon('menu')}</button>
+        <div>
+          <h1 id="page-title">概览</h1>
+          <p class="page-sub" id="page-sub"></p>
+        </div>
+        <div class="topbar-actions">
+          <span class="chip-addr" id="gateway-addr" title="网关调用地址">${esc(baseUrl())}/v1</span>
+          <button class="btn sm" id="btn-copy-addr">${icon('copy')}复制地址</button>
+        </div>
+      </header>
+      <main class="content" id="page"></main>
+    </div>
+  </div>`;
+}
+
+function loginHtml() {
+  const setup = Boolean(state.meta?.needs_setup);
+  return `
+  <div class="login-wrap">
+    <div class="login-card">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="18" height="18" viewBox="0 0 32 32"><path d="M9 23V10l7 7 7-7v13" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/></svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">${esc(state.meta?.gateway?.name || 'ModelGate')}</span>
+          <span class="brand-sub">Model Gateway</span>
+        </div>
+      </div>
+      <div>
+        <div class="login-title">${setup ? '第一次打开，先设个密码' : '登录控制台'}</div>
+        <div class="login-sub">${
+          setup ? '这个密码只存在本机的 SQLite 里，用来保护控制台' : '配置上游通道、签发对外 Key、查看用量'
+        }</div>
+      </div>
+      <form id="login-form" style="display:flex;flex-direction:column;gap:12px">
+        <div class="field">
+          <label for="pw">${setup ? '设置管理密码（至少 6 位）' : '管理密码'}</label>
+          <input class="input" id="pw" type="password" autocomplete="${setup ? 'new-password' : 'current-password'}" required />
+        </div>
+        ${
+          setup
+            ? `<div class="field">
+                 <label for="pw2">再输一次</label>
+                 <input class="input" id="pw2" type="password" autocomplete="new-password" required />
+               </div>`
+            : ''
+        }
+        <div id="login-error" class="small" style="color:var(--danger);display:none"></div>
+        <button class="btn primary block" type="submit">${setup ? '设置并进入' : '进入控制台'}</button>
+      </form>
+      <div class="small muted" style="line-height:1.6;border-top:1px solid var(--line);padding-top:12px">
+        网关只在本机运行：上游 Key 与对外 Key 都用 AES-256 加密落在本地 SQLite，数据目录可从菜单「打开数据目录」查看。
+      </div>
+    </div>
+  </div>`;
+}
+
+async function boot() {
+  try {
+    state.meta = await api('/admin/api/session');
+  } catch {
+    app.innerHTML = `<div class="login-wrap"><div class="login-card"><div class="login-title">网关无响应</div><div class="small muted">确认服务已启动后刷新页面。</div></div></div>`;
+    return;
+  }
+  if (!state.meta.authenticated) renderLogin();
+  else renderShell();
+}
+
+function renderLogin() {
+  app.innerHTML = loginHtml();
+  const form = document.getElementById('login-form');
+  const error = document.getElementById('login-error');
+  const setup = Boolean(state.meta?.needs_setup);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('button');
+    const password = document.getElementById('pw').value;
+    if (setup) {
+      const again = document.getElementById('pw2').value;
+      if (password !== again) {
+        error.style.display = 'block';
+        error.textContent = '两次输入的密码不一致';
+        return;
+      }
+    }
+    btn.disabled = true;
+    btn.textContent = setup ? '初始化中…' : '验证中…';
+    try {
+      if (setup) await api('/admin/api/setup', { method: 'POST', body: { password } });
+      else await api('/admin/api/login', { method: 'POST', body: { password } });
+      state.meta = await api('/admin/api/session');
+      renderShell();
+    } catch (err) {
+      error.style.display = 'block';
+      error.textContent = err.message;
+      btn.disabled = false;
+      btn.textContent = setup ? '设置并进入' : '进入控制台';
+    }
+  });
+  document.getElementById('pw').focus();
+}
+
+function renderShell() {
+  app.innerHTML = shellHtml();
+  document.getElementById('btn-logout').addEventListener('click', async () => {
+    await api('/admin/api/logout', { method: 'POST' }).catch(() => {});
+    state.meta = await api('/admin/api/session').catch(() => ({ authenticated: false }));
+    renderLogin();
+  });
+  document.getElementById('btn-copy-addr').addEventListener('click', async () => {
+    await navigator.clipboard.writeText(baseUrl());
+    toast('网关地址已复制');
+  });
+  document.getElementById('menu-toggle').addEventListener('click', () => {
+    document.getElementById('sidebar').classList.toggle('open');
+  });
+  window.addEventListener('hashchange', route);
+  route();
+}
+
+async function route() {
+  const key = (location.hash.replace(/^#\/?/, '') || 'overview').split('?')[0];
+  const target = ROUTES[key] ? key : 'overview';
+  state.route = target;
+  const conf = ROUTES[target];
+
+  document.querySelectorAll('.nav-item').forEach((el) => {
+    el.classList.toggle('active', el.dataset.route === target);
+  });
+  document.getElementById('page-title').textContent = conf.title;
+  document.getElementById('page-sub').textContent = conf.sub;
+  document.getElementById('sidebar')?.classList.remove('open');
+
+  const page = document.getElementById('page');
+  page.innerHTML = `<div class="card"><div class="card-body"><div class="skeleton" style="height:120px;border-radius:10px;background:rgba(255,255,255,.03)"></div></div></div>`;
+  try {
+    await conf.render(page, { state, baseUrl, refresh: route });
+  } catch (err) {
+    if (err.status === 401) {
+      state.meta = { ...state.meta, authenticated: false };
+      renderLogin();
+      return;
+    }
+    page.innerHTML = `<div class="card"><div class="empty">${icon('alert')}<h3>加载失败</h3><p>${esc(err.message)}</p></div></div>`;
+  }
+}
+
+boot();

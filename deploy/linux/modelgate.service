@@ -1,0 +1,25 @@
+[Unit]
+Description=ModelGate 模型网关
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=modelgate
+Group=modelgate
+WorkingDirectory=/opt/modelgate
+Environment=PORT=8812
+Environment=HOST=127.0.0.1
+Environment=GATEWAY_DATA_DIR=/var/lib/modelgate
+Environment=NODE_ENV=production
+ExecStart=/opt/modelgate/runtime/node /opt/modelgate/server/index.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/modelgate
+
+[Install]
+WantedBy=multi-user.target
