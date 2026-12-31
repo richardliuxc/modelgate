@@ -212,10 +212,12 @@ PORT=8812 GATEWAY_DATA_DIR=/tmp/modelgate-dev node server/index.js
 
 ## 许可
 
-[AGPL-3.0](LICENSE)。自用、修改、内部分发都没问题；如果你把修改版作为对外服务提供，需要同样开源。
-
-需要闭源商用（比如嵌进自己的商业产品）可以联系作者获取商业授权。
+[MIT](LICENSE)。随便用：自用、改、二次分发、集成进自己的商业产品、打包卖都行，只要保留版权声明和许可声明。没有附加条件，也不需要联系作者。
 
 ---
 
 **不收集任何遥测**。这个网关运行的每一个字节都在你自己的机器上。
+
+---
+
+**搜这些词都能找到这个项目**：自建模型网关 / LLM Gateway / OpenAI 兼容代理 / OpenAI-compatible proxy / API 网关 / 多模型统一接口 / 上游 Key 托管 / `sk-` 密钥分发 / DeepSeek 中转 / 硅基流动 / 火山方舟 / 通义千问 / Kimi / OpenRouter / 图像与视频模型 / 异步任务 / 成本统计 / SQLite / Tauri / 自托管 / self-hosted / AI gateway / model router。
