@@ -7,6 +7,7 @@ import { ensureInit, q, getSetting, getRetention, applyLogRetention } from './db
 import { createRouter, sendJson, fail, serveStatic } from './http.js';
 import { registerAdmin } from './admin.js';
 import { registerGateway } from './gateway.js';
+import { warmUpdateCache } from './update.js';
 
 /* 首次启动：生成管理密码，落在 data/.admin-pass，只在控制台提示一次 */
 const passFile = path.join(DATA_DIR, '.admin-pass');
@@ -20,6 +21,8 @@ if (!fs.existsSync(passFile)) {
 }
 
 const router = createRouter();
+/* 启动后静默查一次新版本，用户打开控制台时结果已经在缓存里 */
+warmUpdateCache();
 registerAdmin(router);
 registerGateway(router);
 

@@ -4,6 +4,7 @@ import { readJson, readBody, ok, fail, parseCookies, clientIp, dayStart, localDa
 import { testOss } from './oss.js';
 import { buildBackup, stageImport, dataDirInfo } from './backup.js';
 import { fetchBalance } from './balance.js';
+import { checkForUpdate } from './update.js';
 import { VERSION } from './config.js';
 import { spawn } from 'node:child_process';
 import { suggestKind, suggestKinds, MODEL_KINDS } from './model-kind.js';
@@ -162,6 +163,7 @@ export function registerAdmin(router) {
       needs_setup: getSetting('setup_completed', false) !== true,
       gateway: getGatewayMeta(),
       version: VERSION,
+      update_check: getSetting('update_check', true) !== false,
       kinds: [...PROVIDER_KINDS],
       modelKinds: MODEL_KINDS,
     });
@@ -733,6 +735,17 @@ export function registerAdmin(router) {
   });
 
   /* 设置 */
+  /* 版本更新：控制台启动时会静默问一次，用户也可以手动点检查 */
+  router.get('/admin/api/update', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    return ok(res, await checkForUpdate());
+  });
+
+  router.post('/admin/api/update/check', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    return ok(res, await checkForUpdate({ force: true }));
+  });
+
   router.get('/admin/api/settings', (req, res) => {
     if (!requireAdmin(req, res)) return;
     return ok(res, {
@@ -742,6 +755,7 @@ export function registerAdmin(router) {
       retention: getRetention(),
       default_retention: DEFAULT_RETENTION,
       storage: { ...dataDirInfo(), log_rows: q.get('SELECT COUNT(*) AS c FROM logs')?.c || 0 },
+      update: { check: getSetting('update_check', true) !== false },
       version: VERSION,
     });
   });
@@ -749,6 +763,7 @@ export function registerAdmin(router) {
   router.put('/admin/api/settings', async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const body = await readJson(req);
+    if (body.update && body.update.check !== undefined) setSetting('update_check', Boolean(body.update.check));
     if (body.gateway) {
       if (body.gateway.name !== undefined) setSetting('gateway_name', String(body.gateway.name).trim() || 'ModelGate');
       if (body.gateway.public_base !== undefined) setSetting('public_base', String(body.gateway.public_base).trim());

@@ -143,6 +143,24 @@ fn open_path(path: &Path) {
     let _ = Command::new("xdg-open").arg(path).status();
 }
 
+/// 控制台里的外链（下载页、文档）不该把应用窗口导航走，一律丢给系统浏览器
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).status();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).status();
+}
+
+fn is_local_url(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    matches!(url.scheme(), "tauri" | "about" | "data" | "blob")
+        || host == "127.0.0.1"
+        || host == "localhost"
+        || host == "::1"
+}
+
 fn copy_text(text: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -208,6 +226,14 @@ fn main() {
                 .inner_size(1320.0, 880.0)
                 .min_inner_size(980.0, 640.0)
                 .visible(false)
+                /* 点外链（下载安装包、文档）时交给系统浏览器，窗口本身留在控制台 */
+                .on_navigation(|url| {
+                    if is_local_url(url) {
+                        return true;
+                    }
+                    open_url(url.as_str());
+                    false
+                })
                 .build()?;
 
             let window_for_close = window.clone();

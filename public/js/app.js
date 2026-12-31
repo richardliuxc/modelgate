@@ -83,6 +83,7 @@ function shellHtml() {
           <button class="btn sm" id="btn-copy-addr">${icon('copy')}复制地址</button>
         </div>
       </header>
+      <div class="update-bar" id="update-bar" hidden></div>
       <main class="content" id="page"></main>
     </div>
   </div>`;
@@ -192,6 +193,56 @@ function renderShell() {
   });
   window.addEventListener('hashchange', route);
   route();
+  checkUpdateBar();
+}
+
+const UPDATE_SKIP_KEY = 'mg-update-skip';
+
+/* 启动时静默问一次有没有新版本；断网、内网、被墙都不打扰用户 */
+async function checkUpdateBar() {
+  const bar = document.getElementById('update-bar');
+  if (!bar) return;
+  if (state.meta?.update_check === false) return;
+  let info;
+  try {
+    info = await api('/admin/api/update');
+  } catch {
+    return;
+  }
+  if (!info || !info.has_update || !info.latest) return;
+  if (localStorage.getItem(UPDATE_SKIP_KEY) === info.latest) return;
+
+  const dmg = info.source === 'release-dmg';
+  bar.innerHTML = `
+    <span class="update-dot"></span>
+    <span class="update-text">
+      <b>新版本 ${esc(info.latest)}</b>
+      <span class="update-sub">${dmg ? '安装包已发布，下载后覆盖安装即可，数据不会丢' : '已有新版本，去 Releases 页看看这次改了什么'}</span>
+    </span>
+    <span class="spacer"></span>
+    <a class="btn sm primary" href="${esc(info.url)}" target="_blank" rel="noopener">去下载</a>
+    <button class="btn sm" data-update-notes>更新说明</button>
+    <button class="icon-btn" data-update-close title="不再提示这个版本">${icon('x')}</button>`;
+  bar.hidden = false;
+
+  bar.querySelector('[data-update-close]').addEventListener('click', () => {
+    localStorage.setItem(UPDATE_SKIP_KEY, info.latest);
+    bar.hidden = true;
+  });
+  const notes = bar.querySelector('[data-update-notes]');
+  if (notes) {
+    notes.addEventListener('click', () => {
+      const box = bar.querySelector('.update-notes');
+      if (box) {
+        box.remove();
+        return;
+      }
+      const pre = document.createElement('div');
+      pre.className = 'update-notes';
+      pre.textContent = info.notes || '这个版本没有附更新说明，点「去下载」看完整发布页。';
+      bar.appendChild(pre);
+    });
+  }
 }
 
 async function route() {

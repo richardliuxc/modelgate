@@ -8,6 +8,7 @@ export default async function render(el, ctx) {
   const oss = data.oss;
   const retention = data.retention || data.default_retention || { days: 30, rows: 100000 };
   const storage = data.storage || { dir: 'data/', log_rows: 0 };
+  const update = data.update || { check: true };
 
   el.innerHTML = `
   <div class="settings-stack">
@@ -141,6 +142,26 @@ export default async function render(el, ctx) {
         <div class="row">
           <button class="btn" id="ret-save">保存并立即清理</button>
           <span class="small muted">当前日志 <span class="tnum">${storage.log_rows}</span> 条</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>版本与更新</h2><span class="sub">只看 GitHub 上有没有新的安装包，不上传任何使用数据</span></div>
+      <div class="card-body" style="display:flex;flex-direction:column;gap:13px">
+        <div class="kv">
+          <div class="k">当前版本</div><div class="v mono">v${esc(data.version || '')}</div>
+          <div class="k">GitHub 最新版本</div><div class="v mono" id="up-latest">检查中…</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="up-check" ${update.check === false ? '' : 'checked'}/>
+          <span class="track"></span>
+          <span class="label">启动时检查新版本</span>
+        </label>
+        <div class="row" style="gap:10px;flex-wrap:wrap">
+          <button class="btn" id="up-now">${icon('refresh')}立即检查</button>
+          <a class="btn" id="up-download" href="#" target="_blank" rel="noopener" hidden>${icon('external')}打开下载页</a>
+          <span class="small muted" id="up-result"></span>
         </div>
       </div>
     </div>
@@ -364,6 +385,70 @@ export default async function render(el, ctx) {
     } finally {
       btn.disabled = false;
       btn.innerHTML = `${icon('refresh')}测试连接`;
+    }
+  });
+
+  /* 版本与更新 */
+  const upLatest = document.getElementById('up-latest');
+  const upResult = document.getElementById('up-result');
+  const upDownload = document.getElementById('up-download');
+
+  const paintUpdate = (info) => {
+    if (!info) {
+      upLatest.textContent = '—';
+      upResult.textContent = '';
+      return;
+    }
+    upLatest.textContent = info.latest ? `v${info.latest}` : '—';
+    if (info.error) {
+      upResult.innerHTML = `<span class="tag">暂时没连上更新服务</span> <span class="small muted">${esc(info.error)}</span>`;
+      upDownload.hidden = true;
+      return;
+    }
+    if (!info.latest) {
+      upResult.textContent = '仓库还没发布版本';
+      upDownload.hidden = true;
+      return;
+    }
+    if (info.has_update) {
+      upResult.innerHTML = `<span class="tag">有新版本可装</span>`;
+      upDownload.href = info.url;
+      upDownload.hidden = false;
+    } else {
+      upResult.innerHTML = `<span class="tag green">${icon('check')}已是最新</span>`;
+      upDownload.hidden = true;
+    }
+  };
+
+  api('/admin/api/update').then(paintUpdate).catch(() => paintUpdate(null));
+
+  document.getElementById('up-now').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.innerHTML = `${icon('refresh')}检查中…`;
+    try {
+      const info = await api('/admin/api/update/check', { method: 'POST' });
+      paintUpdate(info);
+      toast(info.has_update ? `发现新版本 ${info.latest}` : '已经是最新版本');
+      /* 刚检查到的新版本，把之前「不再提示」的记录清掉，横幅才会重新出现 */
+      if (info.has_update) localStorage.removeItem('mg-update-skip');
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `${icon('refresh')}立即检查`;
+    }
+  });
+
+  document.getElementById('up-check').addEventListener('change', async (e) => {
+    const on = e.currentTarget.checked;
+    try {
+      await api('/admin/api/settings', { method: 'PUT', body: { update: { check: on } } });
+      if (ctx.state.meta) ctx.state.meta.update_check = on;
+      toast(on ? '启动时会检查新版本' : '已关闭自动检查');
+    } catch (err) {
+      e.currentTarget.checked = !on;
+      toast(err.message, 'err');
     }
   });
 }
