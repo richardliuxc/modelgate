@@ -12,6 +12,8 @@
 
 > 一句话：**它是一层你自己的 OpenAI 兼容网关，前端是一个不需要构建的控制台。**
 
+**官网：<https://richardliuxc.github.io/modelgate/>** · 不想看字，直接看页面。
+
 ---
 
 ## 目录
