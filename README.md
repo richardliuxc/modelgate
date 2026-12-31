@@ -12,8 +12,6 @@
 
 > 一句话：**它是一层你自己的 OpenAI 兼容网关，前端是一个不需要构建的控制台。**
 
-![概览](docs/screenshots/overview.png)
-
 ---
 
 ## 目录
@@ -33,17 +31,23 @@
 
 ## 界面预览
 
-| 上游通道（含余额） | 模型库 |
-| --- | --- |
-| ![通道](docs/screenshots/providers.png) | ![模型](docs/screenshots/models.png) |
+> 截图均为 1600×1000 实拍，数据来自演示实例（`sk-demo-…`、`gw.example.com`、`/tmp/mg-demo`）。
 
-| 请求日志 | 对外密钥 |
+| 概览 | 上游通道（含余额） |
 | --- | --- |
-| ![日志](docs/screenshots/logs.png) | ![密钥](docs/screenshots/keys.png) |
+| ![概览](docs/screenshots/overview.png) | ![通道](docs/screenshots/providers.png) |
 
-| 设置（对象存储 / 备份 / 日志保留） | 接入文档（示例随选随生成） |
+| 模型库 | 对外密钥 |
 | --- | --- |
-| ![设置](docs/screenshots/settings.png) | ![文档](docs/screenshots/docs.png) |
+| ![模型](docs/screenshots/models.png) | ![密钥](docs/screenshots/keys.png) |
+
+| 请求日志 | 接入文档（示例随选随生成） |
+| --- | --- |
+| ![日志](docs/screenshots/logs.png) | ![文档](docs/screenshots/docs.png) |
+
+| 设置（对象存储） | 备份与恢复（含日志保留） |
+| --- | --- |
+| ![设置](docs/screenshots/settings.png) | ![备份](docs/screenshots/backup.png) |
 
 ---
 
