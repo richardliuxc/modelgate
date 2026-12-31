@@ -50,12 +50,16 @@ fetch_node() {
   actual="$(sha_cmd "$cache/${file}.${ext}" | awk '{print $1}')"
   [[ -n "$expect" && "$expect" == "$actual" ]] || { echo "校验失败：${file}.${ext}"; exit 1; }
   echo "==> 校验通过 ${file}.${ext}"
+  local tmp="$dir/.unpack"
+  rm -rf "$tmp"; mkdir -p "$tmp"
   if [[ "$ext" == "zip" ]]; then
-    unzip -p "$cache/${file}.zip" "${file}/node.exe" > "$dir/runtime-node"
+    unzip -q "$cache/${file}.zip" -d "$tmp" || { echo "解压失败：$file"; exit 1; }
+    mv "$tmp/${file}/node.exe" "$dir/runtime-node"
   else
-    tar -xzf "$cache/${file}.tar.gz" -C "$dir" --strip-components=2 "${file}/bin/node" 2>/dev/null \
-      || tar -xzf "$cache/${file}.tar.gz" "${file}/bin/node" -O > "$dir/runtime-node"
+    tar -xzf "$cache/${file}.tar.gz" -C "$tmp" || { echo "解压失败：$file"; exit 1; }
+    mv "$tmp/${file}/bin/node" "$dir/runtime-node"
   fi
+  rm -rf "$tmp"
   [[ -s "$dir/runtime-node" ]] || { echo "解压失败：$file"; exit 1; }
 }
 
