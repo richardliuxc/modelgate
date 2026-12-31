@@ -420,6 +420,7 @@ tr:hover .cell-ico span { background: rgba(255, 255, 255, 0.06); color: var(--te
 .tag.green { background: var(--success-soft); border-color: rgba(69, 212, 131, 0.28); color: var(--success); }
 .tag.red { background: var(--danger-soft); border-color: rgba(240, 101, 79, 0.28); color: var(--danger); }
 .tag.blue { background: var(--info-soft); border-color: rgba(122, 162, 247, 0.28); color: var(--info); }
+.tag.violet { background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.3); color: #b9a4ff; }
 .tag.mono { font-family: var(--mono); font-size: 11px; }
 
 .code {

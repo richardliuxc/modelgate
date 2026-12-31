@@ -6,6 +6,7 @@ import { buildBackup, stageImport, dataDirInfo } from './backup.js';
 import { fetchBalance } from './balance.js';
 import { VERSION } from './config.js';
 import { spawn } from 'node:child_process';
+import { suggestKind, suggestKinds, MODEL_KINDS } from './model-kind.js';
 
 const COOKIE = 'gw_session';
 
@@ -33,7 +34,9 @@ function setSessionCookie(res, token) {
 
 /* ---------- 上游通道 ---------- */
 
-const KINDS = new Set(['chat', 'image', 'video']);
+const KINDS = new Set(MODEL_KINDS);
+/* 通道自己的默认类型只有三种：它决定这个通道主要接什么活 */
+const PROVIDER_KINDS = new Set(['chat', 'image', 'video']);
 
 export function normalizeBase(url) {
   let base = String(url || '').trim().replace(/\/+$/, '');
@@ -159,7 +162,8 @@ export function registerAdmin(router) {
       needs_setup: getSetting('setup_completed', false) !== true,
       gateway: getGatewayMeta(),
       version: VERSION,
-      kinds: [...KINDS],
+      kinds: [...PROVIDER_KINDS],
+      modelKinds: MODEL_KINDS,
     });
   });
 
@@ -251,7 +255,7 @@ export function registerAdmin(router) {
     const baseUrl = normalizeBase(body.base_url);
     if (!name) return fail(res, 400, '请填写通道名称');
     if (!baseUrl) return fail(res, 400, '请填写 Base URL');
-    if (!KINDS.has(body.kind)) return fail(res, 400, '通道类型只支持 chat / image / video');
+    if (!PROVIDER_KINDS.has(body.kind)) return fail(res, 400, '通道类型只支持 chat / image / video');
     const id = shortId('p_');
     const ts = Date.now();
     q.run(
@@ -297,6 +301,10 @@ export function registerAdmin(router) {
     if (body.extra_headers !== undefined) assign('extra_headers', JSON.stringify(body.extra_headers || {}));
     if (body.timeout_ms !== undefined) assign('timeout_ms', Number(body.timeout_ms) || 120000);
     if (body.enabled !== undefined) assign('enabled', body.enabled ? 1 : 0);
+    if (body.kind !== undefined) {
+      if (!KINDS.has(String(body.kind))) return fail(res, 400, '模型类型不合法');
+      assign('kind', String(body.kind));
+    }
     if (body.note !== undefined) assign('note', String(body.note));
     if (body.balance_amount !== undefined) {
       /* 厂商没有余额接口时，允许手动维护一个数（界面上标「手动」） */
@@ -353,8 +361,12 @@ export function registerAdmin(router) {
     const result = await fetchRemoteModels(row);
     if (!result.ok) return fail(res, 400, result.message || '拉取失败', { url: result.url });
     const existing = new Set(q.all('SELECT upstream_name FROM models WHERE provider_id = ?', row.id).map((m) => m.upstream_name));
+    /* 上游只给 id 不给模态，这里按名字推断一次，弹窗里预选正确的类型 */
+    const { models: suggested, counts } = suggestKinds(result.models, row.kind);
     return ok(res, {
-      models: result.models.map((name) => ({ name, imported: existing.has(name) })),
+      models: suggested.map((m) => ({ ...m, imported: existing.has(m.name) })),
+      counts,
+      provider_kind: row.kind,
       url: result.url,
       latency: result.latency,
     });
@@ -385,7 +397,8 @@ export function registerAdmin(router) {
       const name = String(typeof raw === 'string' ? raw : raw.name || '').trim();
       if (!name) continue;
       const alias = String((raw && raw.alias) || name).trim();
-      const kind = KINDS.has(raw?.kind) ? raw.kind : provider.kind;
+      const explicit = raw && typeof raw === 'object' ? raw.kind : null;
+      const kind = KINDS.has(explicit) ? explicit : suggestKind(name, provider.kind).kind;
       const exists = q.get('SELECT id FROM models WHERE alias = ?', alias);
       if (exists) {
         skipped += 1;
@@ -422,6 +435,10 @@ export function registerAdmin(router) {
       assign('alias', String(body.alias).trim());
     }
     if (body.enabled !== undefined) assign('enabled', body.enabled ? 1 : 0);
+    if (body.kind !== undefined) {
+      if (!KINDS.has(String(body.kind))) return fail(res, 400, '模型类型不合法');
+      assign('kind', String(body.kind));
+    }
     if (body.input_price !== undefined) assign('input_price', Number(body.input_price) || 0);
     if (body.output_price !== undefined) assign('output_price', Number(body.output_price) || 0);
     if (body.upstream_name !== undefined) assign('upstream_name', String(body.upstream_name).trim());
@@ -485,6 +502,10 @@ export function registerAdmin(router) {
     };
     if (body.name !== undefined) assign('name', String(body.name).trim());
     if (body.enabled !== undefined) assign('enabled', body.enabled ? 1 : 0);
+    if (body.kind !== undefined) {
+      if (!KINDS.has(String(body.kind))) return fail(res, 400, '模型类型不合法');
+      assign('kind', String(body.kind));
+    }
     if (body.rpm !== undefined) assign('rpm', Math.max(Number(body.rpm) || 0, 0));
     if (body.quota_tokens !== undefined) assign('quota_tokens', Math.max(Number(body.quota_tokens) || 0, 0));
     if (body.expires_at !== undefined) assign('expires_at', body.expires_at ? Number(body.expires_at) : null);

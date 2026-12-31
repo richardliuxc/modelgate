@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { kindLabel } from './model-kind.js';
 import { q, getOss } from './db.js';
 import { decrypt, hashApiKey } from './crypto.js';
 import { readBody, sendJson, fail, clientIp } from './http.js';
@@ -144,6 +145,14 @@ function scanUsage(text) {
   return { prompt, completion, total };
 }
 
+const KIND_ENTRY = {
+  image: '/v1/images/generations',
+  video: '各家的视频任务接口（如 /v1/videos）',
+  embedding: '/v1/embeddings',
+  audio: '/v1/audio/speech',
+  rerank: '上游自己的重排接口',
+};
+
 export function registerGateway(router) {
   /* 模型清单 */
   router.get('/v1/models', (req, res) => {
@@ -199,6 +208,18 @@ export function registerGateway(router) {
       if (!model.provider_enabled) return gatewayError(res, 503, `模型 ${payload.model} 的上游通道已停用`, 'provider_disabled');
       if (auth.allowed.length && !auth.allowed.includes(model.alias)) {
         return gatewayError(res, 403, `当前 API Key 无权使用模型 ${model.alias}`, 'model_forbidden', 'permission_error');
+      }
+      /* 类型对不上就直接说清楚，别把上游一句 400 丢给调用方 */
+      if ((viaSuffix || suffix === 'embeddings') && model.kind !== 'chat' && !(suffix === 'embeddings' && model.kind === 'embedding')) {
+        const entry = KIND_ENTRY[model.kind] || '对应的专用接口';
+        return gatewayError(
+          res,
+          400,
+          `模型 ${model.alias} 在模型库里的类型是「${kindLabel(model.kind)}」，要走 ${entry}，不能用 ${suffix} 调用。` +
+            '如果上游确实支持用这个接口，把「模型库」里该模型的类型改回「对话」即可。',
+          'model_kind_mismatch',
+          'invalid_request_error',
+        );
       }
       if (payload.model !== model.upstream_name) payload.model = model.upstream_name;
     }

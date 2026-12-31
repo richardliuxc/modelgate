@@ -1,4 +1,4 @@
-import { api, icon, esc, toast, drawer, modal, confirmDialog, fmtMs, timeAgo, KIND_LABEL, KIND_ICON, copyText } from '../core.js';
+import { api, icon, esc, toast, drawer, modal, confirmDialog, fmtMs, timeAgo, KIND_LABEL, KIND_ICON, KIND_TONE, PROVIDER_KINDS, MODEL_KINDS, copyText } from '../core.js';
 
 const PRESETS = [
   { name: 'DeepSeek', kind: 'chat', base_url: 'https://api.deepseek.com/v1', auth_style: 'bearer' },
@@ -13,11 +13,8 @@ const PRESETS = [
   { name: '自建 / 中转（x-api-key）', kind: 'chat', base_url: 'https://your-gateway.example.com/v1', auth_style: 'header', auth_header: 'x-api-key' },
 ];
 
-const KINDS = [
-  { key: 'chat', label: '对话', icon: 'chat' },
-  { key: 'image', label: '图像', icon: 'image' },
-  { key: 'video', label: '视频', icon: 'film' },
-];
+/* 通道只分三种；模型可以有六种，见 core.js 的 MODEL_KINDS */
+const KINDS = PROVIDER_KINDS.map((key) => ({ key, label: KIND_LABEL[key], icon: KIND_ICON[key] }));
 
 export default async function render(el, ctx) {
   const { providers } = await api('/admin/api/providers');
@@ -375,29 +372,49 @@ async function openDiscover(provider, ctx) {
   }
   const models = data.models;
   const selected = new Set(models.filter((m) => !m.imported).map((m) => m.name));
-  const kinds = Object.fromEntries(models.map((m) => [m.name, provider.kind]));
+  /* 上游只给模型名，服务端已按名字推断过类型；这里预选推断结果，认不出来才跟通道走 */
+  const suggested = Object.fromEntries(models.map((m) => [m.name, m.kind || provider.kind]));
+  const kinds = { ...suggested };
+  const reasonOf = Object.fromEntries(models.map((m) => [m.name, m.kind_reason || '']));
+
+  /* 行内标记：识别结果与通道默认不同才显示，认出图像/视频/向量一眼可见 */
+  const kindTag = (name) => {
+    const guess = suggested[name];
+    const current = kinds[name];
+    if (current !== guess) return `<span class="tag" title="已手动改过，识别结果：${KIND_LABEL[guess]}">已改</span>`;
+    if (guess === provider.kind && !reasonOf[name]) return '';
+    const tone = KIND_TONE[guess] || '';
+    return `<span class="tag ${tone}" title="${esc(reasonOf[name] || '跟随通道类型')}">${icon(KIND_ICON[guess] || 'cube')}${KIND_LABEL[guess] || guess}</span>`;
+  };
 
   modal({
     title: '拉取模型列表',
     sub: `${provider.name} · ${data.models.length} 个模型 · ${fmtMs(data.latency)}`,
     wide: true,
     body: models.length
-      ? `<div class="row" style="margin-bottom:10px">
-           <span class="small muted">勾选要暴露在本网关上的模型，导入后可在「模型库」改别名和价格。</span>
+      ? `<div class="row" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+           <input class="input" data-search placeholder="搜索模型名" style="height:28px;width:200px;font-size:12.5px" />
            <span class="spacer"></span>
            <button class="btn xs" data-all>全选</button>
            <button class="btn xs" data-none>清空</button>
+           <button class="btn xs" data-reset title="把每行的类型恢复成按模型名识别出来的结果">按识别结果重置</button>
          </div>
-         <div class="pick-list">
+         <div class="row small muted" style="margin-bottom:10px;gap:10px;flex-wrap:wrap">
+           <span>勾选要暴露在本网关上的模型；类型按模型名自动识别，导入后仍可在「模型库」改。</span>
+           <span class="spacer"></span>
+           <span data-counts></span>
+         </div>
+         <div class="pick-list" data-list>
            ${models
              .map(
-               (m) => `<div class="pick-row">
+               (m) => `<div class="pick-row" data-row="${esc(m.name)}">
                  <input type="checkbox" data-model="${esc(m.name)}" ${selected.has(m.name) ? 'checked' : ''} ${m.imported ? 'disabled' : ''} />
                  <span class="name">${esc(m.name)}</span>
+                 <span data-tag="${esc(m.name)}">${kindTag(m.name)}</span>
                  ${m.imported ? '<span class="tag green">已导入</span>' : ''}
                  <span class="spacer"></span>
-                 <select class="select" style="height:26px;width:88px;font-size:12px" data-kind-for="${esc(m.name)}">
-                   ${KINDS.map((k) => `<option value="${k.key}" ${kinds[m.name] === k.key ? 'selected' : ''}>${k.label}</option>`).join('')}
+                 <select class="select" style="height:26px;width:92px;font-size:12px" data-kind-for="${esc(m.name)}">
+                   ${MODEL_KINDS.map((k) => `<option value="${k}" ${kinds[m.name] === k ? 'selected' : ''}>${KIND_LABEL[k]}</option>`).join('')}
                  </select>
                </div>`,
              )
@@ -409,17 +426,49 @@ async function openDiscover(provider, ctx) {
            <button class="btn primary" data-import ${selected.size ? '' : 'disabled'}>导入所选</button>`,
     onMount(panel, close) {
       const countEl = panel.querySelector('[data-count]');
+      const countsEl = panel.querySelector('[data-counts]');
       const importBtn = panel.querySelector('[data-import]');
+
       const sync = () => {
         countEl.textContent = `已选 ${selected.size} 个`;
         importBtn.disabled = selected.size === 0;
+        const tally = {};
+        for (const name of selected) tally[kinds[name]] = (tally[kinds[name]] || 0) + 1;
+        const parts = MODEL_KINDS.filter((k) => tally[k]).map((k) => `${KIND_LABEL[k]} ${tally[k]}`);
+        countsEl.textContent = parts.length ? `已选：${parts.join(' · ')}` : '';
       };
+
       panel.querySelectorAll('[data-model]').forEach((cb) => {
         cb.addEventListener('change', () => {
           if (cb.checked) selected.add(cb.dataset.model);
           else selected.delete(cb.dataset.model);
           sync();
         });
+      });
+      panel.querySelectorAll('[data-kind-for]').forEach((sel) => {
+        sel.addEventListener('change', () => {
+          const name = sel.dataset.kindFor;
+          kinds[name] = sel.value;
+          const tagEl = panel.querySelector(`[data-tag="${CSS.escape(name)}"]`);
+          if (tagEl) tagEl.innerHTML = kindTag(name);
+          sync();
+        });
+      });
+      panel.querySelector('[data-search]')?.addEventListener('input', (e) => {
+        const kw = e.currentTarget.value.trim().toLowerCase();
+        panel.querySelectorAll('[data-row]').forEach((row) => {
+          row.style.display = !kw || row.dataset.row.toLowerCase().includes(kw) ? '' : 'none';
+        });
+      });
+      panel.querySelector('[data-reset]')?.addEventListener('click', () => {
+        for (const m of models) {
+          kinds[m.name] = suggested[m.name];
+          const sel = panel.querySelector(`[data-kind-for="${CSS.escape(m.name)}"]`);
+          if (sel) sel.value = suggested[m.name];
+          const tagEl = panel.querySelector(`[data-tag="${CSS.escape(m.name)}"]`);
+          if (tagEl) tagEl.innerHTML = kindTag(m.name);
+        }
+        sync();
       });
       panel.querySelector('[data-all]')?.addEventListener('click', () => {
         panel.querySelectorAll('[data-model]:not([disabled])').forEach((cb) => {
@@ -435,15 +484,14 @@ async function openDiscover(provider, ctx) {
         });
         sync();
       });
+      sync();
+
       importBtn?.addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
         btn.textContent = '导入中…';
         try {
-          const payload = [...selected].map((name) => ({
-            name,
-            kind: panel.querySelector(`[data-kind-for="${CSS.escape(name)}"]`)?.value || provider.kind,
-          }));
+          const payload = [...selected].map((name) => ({ name, kind: kinds[name] || provider.kind }));
           const res = await api('/admin/api/models', {
             method: 'POST',
             body: { provider_id: provider.id, models: payload },

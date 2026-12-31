@@ -186,5 +186,9 @@ export function fmtDate(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-export const KIND_LABEL = { chat: '对话', image: '图像', video: '视频' };
-export const KIND_ICON = { chat: 'chat', image: 'image', video: 'film' };
+export const KIND_LABEL = { chat: '对话', image: '图像', video: '视频', embedding: '向量', audio: '语音', rerank: '重排' };
+export const KIND_ICON = { chat: 'chat', image: 'image', video: 'film', embedding: 'layers', audio: 'wave', rerank: 'sort' };
+/* 通道自己的类型只有三种，模型可以有六种 */
+export const PROVIDER_KINDS = ['chat', 'image', 'video'];
+export const MODEL_KINDS = ['chat', 'image', 'video', 'embedding', 'audio', 'rerank'];
+export const KIND_TONE = { chat: 'blue', image: 'accent', video: 'violet', embedding: '', audio: '', rerank: '' };

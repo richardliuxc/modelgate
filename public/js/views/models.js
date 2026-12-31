@@ -1,11 +1,11 @@
-import { api, icon, esc, toast, modal, confirmDialog, fmtInt, KIND_LABEL, KIND_ICON, copyText, drawer } from '../core.js';
+import { api, icon, esc, toast, modal, confirmDialog, fmtInt, KIND_LABEL, KIND_ICON, KIND_TONE, MODEL_KINDS, copyText, drawer } from '../core.js';
 
 export default async function render(el, ctx) {
   const [{ models }, { providers }] = await Promise.all([api('/admin/api/models'), api('/admin/api/providers')]);
   let kindFilter = 'all';
   let keyword = '';
 
-  const kindOptions = ['all', 'chat', 'image', 'video'];
+  const kindOptions = ['all', ...MODEL_KINDS];
 
   el.innerHTML = `
     <div class="row" style="margin-bottom:16px;gap:10px;flex-wrap:wrap">
@@ -51,7 +51,7 @@ export default async function render(el, ctx) {
           <div class="cell-main mono">${esc(m.alias)}</div>
           ${m.alias !== m.upstream_name ? `<div class="cell-sub">别名</div>` : ''}
         </td>
-        <td><span class="tag ${m.kind === 'chat' ? 'blue' : m.kind === 'image' ? 'accent' : ''}">${icon(KIND_ICON[m.kind] || 'cube')}${KIND_LABEL[m.kind] || m.kind}</span></td>
+        <td><span class="tag ${KIND_TONE[m.kind] || ''}">${icon(KIND_ICON[m.kind] || 'cube')}${KIND_LABEL[m.kind] || m.kind}</span></td>
         <td>
           <div style="font-size:12.5px">${esc(m.provider_name)}</div>
           ${m.provider_enabled ? '' : '<div class="cell-sub" style="color:var(--danger)">通道已停用</div>'}
@@ -144,6 +144,13 @@ function editModel(m, ctx, draw) {
           <input class="input mono" name="upstream_name" value="${esc(m.upstream_name)}" />
         </div>
         <div class="field">
+          <label>模型类型</label>
+          <select class="select" name="kind">
+            ${MODEL_KINDS.map((k) => `<option value="${k}" ${m.kind === k ? 'selected' : ''}>${KIND_LABEL[k]}</option>`).join('')}
+          </select>
+          <div class="hint">决定 <span class="code">/v1/models</span> 里报的类型，也决定该走哪个接口。</div>
+        </div>
+        <div class="field">
           <label>输入单价（元 / 百万 token）</label>
           <input class="input tnum" name="input_price" type="number" step="0.01" min="0" value="${m.input_price || 0}" />
         </div>
@@ -164,6 +171,7 @@ function editModel(m, ctx, draw) {
             body: {
               alias: panel.querySelector('[name=alias]').value.trim(),
               upstream_name: panel.querySelector('[name=upstream_name]').value.trim(),
+              kind: panel.querySelector('[name=kind]').value,
               input_price: Number(panel.querySelector('[name=input_price]').value) || 0,
               output_price: Number(panel.querySelector('[name=output_price]').value) || 0,
             },
@@ -207,11 +215,10 @@ function manualAdd(providers, ctx) {
         <div class="field">
           <label>类型</label>
           <select class="select" name="kind">
-            <option value="">跟随通道</option>
-            <option value="chat">对话</option>
-            <option value="image">图像</option>
-            <option value="video">视频</option>
+            <option value="">自动识别</option>
+            ${MODEL_KINDS.map((k) => `<option value="${k}">${KIND_LABEL[k]}</option>`).join('')}
           </select>
+          <div class="hint">留空则按模型名识别，认不出来跟随通道类型。</div>
         </div>
       </div>`,
     foot: `<span class="left"></span><button class="btn" data-close>取消</button><button class="btn primary" data-save>登记</button>`,

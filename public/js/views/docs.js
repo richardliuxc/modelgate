@@ -9,13 +9,17 @@ export default async function render(el, ctx) {
   const models = (modelsRes.models || []).filter((m) => m.enabled !== 0);
   const keys = keysRes.keys || [];
 
+  /* 对话示例只列对话模型，图像/视频各有自己的选择器，别让向量模型混进聊天代码里 */
+  const chatModels = models.filter((m) => m.kind === 'chat');
+  const imageModels = models.filter((m) => m.kind === 'image');
+  const videoModels = models.filter((m) => m.kind === 'video');
   const firstChat = models.find((m) => m.kind === 'chat');
   const firstImage = models.find((m) => m.kind === 'image');
   const firstVideo = models.find((m) => m.kind === 'video');
   const state = {
     key: 'sk-gw-…',
-    model: firstChat?.alias || models[0]?.alias || '你的模型别名',
-    image: firstImage?.alias || firstChat?.alias || '你的图像模型别名',
+    model: firstChat?.alias || '你的模型别名',
+    image: firstImage?.alias || '你的图像模型别名',
     video: firstVideo?.alias || '你的视频模型别名',
   };
 
@@ -138,17 +142,17 @@ console.log(resp.choices[0].message.content);`,
               <div class="hint">选中后会读取完整 Key 填进下面的输入框。</div>
             </div>
             <div class="field">
-              <label>已暴露的模型</label>
+              <label>已暴露的对话模型</label>
               <select class="select" id="demo-model-pick">
                 ${
-                  models.length
-                    ? models
+                  chatModels.length
+                    ? chatModels
                         .map(
                           (m) =>
                             `<option value="${esc(m.alias)}" ${m.alias === state.model ? 'selected' : ''}>${esc(m.alias)} · ${esc(KIND_LABEL[m.kind] || m.kind || '')}</option>`,
                         )
                         .join('')
-                    : '<option value="">（模型库还没有模型）</option>'
+                    : '<option value="">（还没有对话模型，去模型库把类型标对）</option>'
                 }
               </select>
             </div>
@@ -160,12 +164,12 @@ console.log(resp.choices[0].message.content);`,
               <label>图像 / 视频模型</label>
               <div class="row" style="gap:8px">
                 <select class="select" id="demo-image-pick">
-                  ${(models.filter((m) => m.kind === 'image').length ? models.filter((m) => m.kind === 'image') : models)
+                  ${imageModels
                     .map((m) => `<option value="${esc(m.alias)}" ${m.alias === state.image ? 'selected' : ''}>${esc(m.alias)}</option>`)
                     .join('') || '<option value="">（无图像模型）</option>'}
                 </select>
                 <select class="select" id="demo-video-pick">
-                  ${(models.filter((m) => m.kind === 'video').length ? models.filter((m) => m.kind === 'video') : [])
+                  ${videoModels
                     .map((m) => `<option value="${esc(m.alias)}" ${m.alias === state.video ? 'selected' : ''}>${esc(m.alias)}</option>`)
                     .join('') || '<option value="">（无视频模型）</option>'}
                 </select>
