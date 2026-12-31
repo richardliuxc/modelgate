@@ -384,6 +384,7 @@ async function openDiscover(provider, ctx) {
   const selected = new Set(models.filter((m) => !m.imported).map((m) => m.name));
   /* 上游只给模型名，服务端已按名字推断过类型；这里预选推断结果，认不出来才跟通道走 */
   const suggested = Object.fromEntries(models.map((m) => [m.name, m.kind || provider.kind]));
+  const confidenceOf = Object.fromEntries(models.map((m) => [m.name, m.kind_confidence || 'high']));
   const kinds = { ...suggested };
   const reasonOf = Object.fromEntries(models.map((m) => [m.name, m.kind_reason || '']));
 
@@ -501,7 +502,12 @@ async function openDiscover(provider, ctx) {
         btn.disabled = true;
         btn.textContent = '导入中…';
         try {
-          const payload = [...selected].map((name) => ({ name, kind: kinds[name] || provider.kind }));
+          const conf = (name) => (kinds[name] === suggested[name] ? confidenceOf[name] || 'high' : 'manual');
+          const payload = [...selected].map((name) => ({
+            name,
+            kind: kinds[name] || provider.kind,
+            kind_confidence: conf(name),
+          }));
           const res = await api('/admin/api/models', {
             method: 'POST',
             body: { provider_id: provider.id, models: payload },

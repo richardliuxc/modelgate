@@ -402,19 +402,25 @@ export function registerAdmin(router) {
       if (!name) continue;
       const alias = String((raw && raw.alias) || name).trim();
       const explicit = raw && typeof raw === 'object' ? raw.kind : null;
-      const kind = KINDS.has(explicit) ? explicit : suggestKind(name, provider.kind).kind;
+      const guess = KINDS.has(explicit) ? null : suggestKind(name, provider.kind);
+      const kind = KINDS.has(explicit) ? explicit : guess.kind;
+      /* 手动指定或名字认得出 = 高置信；认不出先按对话落库，但打上 none，界面会提醒「待确认」 */
+      const confidence = KINDS.has(explicit)
+        ? String((raw && raw.kind_confidence) || 'manual')
+        : guess.confidence;
       const exists = q.get('SELECT id FROM models WHERE alias = ?', alias);
       if (exists) {
         skipped += 1;
         continue;
       }
       q.run(
-        `INSERT INTO models (provider_id, upstream_name, alias, kind, enabled, created_at)
-         VALUES (?, ?, ?, ?, 1, ?)`,
+        `INSERT INTO models (provider_id, upstream_name, alias, kind, enabled, kind_confidence, created_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)`,
         provider.id,
         name,
         alias,
         kind,
+        confidence,
         ts,
       );
       added += 1;
@@ -442,6 +448,7 @@ export function registerAdmin(router) {
     if (body.kind !== undefined) {
       if (!KINDS.has(String(body.kind))) return fail(res, 400, '模型类型不合法');
       assign('kind', String(body.kind));
+      assign('kind_confidence', 'manual');
     }
     if (body.input_price !== undefined) assign('input_price', Number(body.input_price) || 0);
     if (body.output_price !== undefined) assign('output_price', Number(body.output_price) || 0);
@@ -455,6 +462,56 @@ export function registerAdmin(router) {
     if (!requireAdmin(req, res)) return;
     q.run('DELETE FROM models WHERE id = ?', req.params.id);
     return ok(res);
+  });
+
+  /* 批量操作：94 个模型一个个点太慢，这里一次处理启停 / 删 / 改类型 / 批量定价 */
+  router.post('/admin/api/models/batch', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req);
+    const action = String(body.action || '');
+    const ids = Array.isArray(body.ids) ? body.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : [];
+
+    /* 批量定价支持按通道 + 名字前缀圈定范围，不必先勾选 */
+    let targets = ids;
+    if (action === 'price' && !targets.length) {
+      const prefix = String(body.prefix || '').trim();
+      const rows = q.all(
+        `SELECT id, upstream_name, alias FROM models
+          WHERE (? = '' OR provider_id = ?)
+            AND (? = '' OR alias LIKE ? OR upstream_name LIKE ?)`,
+        String(body.provider_id || ''),
+        String(body.provider_id || ''),
+        prefix,
+        `${prefix}%`,
+        `${prefix}%`,
+      );
+      targets = rows.map((r) => r.id);
+    }
+    if (!targets.length) return fail(res, 400, '没有要处理的对象');
+
+    const placeholders = targets.map(() => '?').join(', ');
+    if (action === 'enable' || action === 'disable') {
+      q.run(`UPDATE models SET enabled = ? WHERE id IN (${placeholders})`, action === 'enable' ? 1 : 0, ...targets);
+    } else if (action === 'delete') {
+      q.run(`DELETE FROM models WHERE id IN (${placeholders})`, ...targets);
+    } else if (action === 'kind') {
+      if (!KINDS.has(String(body.kind))) return fail(res, 400, '模型类型不合法');
+      q.run(
+        `UPDATE models SET kind = ?, kind_confidence = 'manual' WHERE id IN (${placeholders})`,
+        String(body.kind),
+        ...targets,
+      );
+    } else if (action === 'price') {
+      q.run(
+        `UPDATE models SET input_price = ?, output_price = ? WHERE id IN (${placeholders})`,
+        Number(body.input_price) || 0,
+        Number(body.output_price) || 0,
+        ...targets,
+      );
+    } else {
+      return fail(res, 400, '不支持的操作');
+    }
+    return ok(res, { affected: targets.length });
   });
 
   /* 对外 Key */

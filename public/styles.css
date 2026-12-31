@@ -637,6 +637,32 @@ pre.snippet .str { color: var(--accent-2); }
 .segmented button { height: 26px; padding: 0 11px; border: 0; background: transparent; color: var(--text-3); border-radius: 7px; font-size: 12px; cursor: pointer; }
 .segmented button.on { background: rgba(255, 255, 255, 0.08); color: var(--text); }
 
+/* 模型库：待确认类型 + 多选 + 批量操作条 */
+.tag.pending {
+  border: 1px dashed rgba(232, 163, 61, 0.55);
+  background: transparent; color: var(--accent-2);
+  height: 20px; padding: 0 7px; font-size: 11px;
+}
+.tag + .tag.pending { margin-left: 6px; }
+
+table.data th.pick, table.data td.pick { width: 34px; padding-right: 0; }
+.cb {
+  width: 14px; height: 14px; margin: 0; cursor: pointer;
+  accent-color: var(--accent); vertical-align: middle;
+}
+table.data tr.picked { background: rgba(232, 163, 61, 0.06); }
+table.data tr.picked td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+
+.bulk-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 12px; padding: 9px 12px; border-radius: 11px;
+  border: 1px solid rgba(232, 163, 61, 0.3);
+  background: linear-gradient(180deg, rgba(232, 163, 61, 0.11), rgba(232, 163, 61, 0.05));
+}
+.bulk-bar[hidden] { display: none; }
+.bulk-count { font-size: 12.5px; font-weight: 600; color: var(--accent-2); margin-right: 4px; }
+.select.xs { height: 24px; padding: 0 6px; font-size: 11.5px; border-radius: 7px; width: auto; }
+
 /* 进度条 */
 .meter { height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); overflow: hidden; }
 .meter > span { display: block; height: 100%; background: linear-gradient(90deg, rgba(242,169,59,.6), var(--accent)); border-radius: 999px; }

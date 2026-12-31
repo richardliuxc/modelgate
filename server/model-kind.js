@@ -47,6 +47,12 @@ const RULES = [
     confidence: 'high',
     re: /(tts|text[-_]?to[-_]?speech|cosyvoice|fish[-_]?speech|gpt[-_]?sovits|whisper|paraformer|sensevoice|asr|speech[-_]|audio[-_]?speech|voice[-_]?clone|musicgen|suno)/i,
   },
+  {
+    /* 认得出的对话/底座家族：名字里带这些前缀就不算「待确认」，避免聚合平台上几十个 Qwen 全被标黄 */
+    kind: 'chat',
+    confidence: 'high',
+    re: /(^|[/_.-])(qwen|deepseek|glm|chatglm|internlm|internvl|kimi|moonshot|llama|mistral|mixtral|claude|gemini|gemma|gpt[-_]?[345]|gpt[-_]?o\d?|o[134][-_]?(mini|preview)?|doubao|hunyuan|ernie|baichuan|yi[-_]?\d|minimax|abab|spark|sensechat|step[-_]?\d|command[-_]?r|phi[-_]?\d|gemma|molmo|pangu|nova[-_]?(pro|lite)|moss|glm[-_]?\d)/i,
+  },
 ];
 
 export const MODEL_KINDS = ['chat', 'image', 'video', 'embedding', 'audio', 'rerank'];

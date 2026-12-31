@@ -86,7 +86,7 @@ CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
 
 /* ---------- 版本化迁移：新用户建库即最新，老用户按 version 逐步升级 ---------- */
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 function tableColumns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -118,6 +118,12 @@ function migrate() {
   if (current < 3) {
     addColumnIfMissing('providers', 'balance_unsupported', 'INTEGER NOT NULL DEFAULT 0');
     db.exec('PRAGMA user_version = 3');
+  }
+
+  /* v4：记住模型类型是怎么来的（自动识别 / 认不出 / 手动改过），界面据此标「待确认」 */
+  if (current < 4) {
+    addColumnIfMissing('models', 'kind_confidence', "TEXT NOT NULL DEFAULT 'high'");
+    db.exec('PRAGMA user_version = 4');
   }
 }
 
