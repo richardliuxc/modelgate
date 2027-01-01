@@ -162,7 +162,9 @@ function openLightbox(items, start) {
 export default async function render(el, ctx) {
   let filter = 'all';
   let kindFilter = '';
-  let data = await api('/admin/api/tasks?limit=80');
+  const inTrash = () => filter === 'trash';
+  const load = async () => api(`/admin/api/tasks?limit=80${inTrash() ? '&trash=1' : ''}`);
+  let data = await load();
 
   el.innerHTML = `
     <div class="row" style="margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -171,6 +173,7 @@ export default async function render(el, ctx) {
         <button data-filter="pending">进行中<i class="seg-count" id="c-pending"></i></button>
         <button data-filter="success">已完成<i class="seg-count" id="c-success"></i></button>
         <button data-filter="failed">失败<i class="seg-count" id="c-failed"></i></button>
+        <button data-filter="trash" title="已删除的记录先放这里，可以还原">回收站<i class="seg-count" id="c-trash"></i></button>
       </div>
       <div class="segmented" id="tk-kind">
         <button data-kind="" class="on">全部类型</button>
@@ -220,6 +223,7 @@ export default async function render(el, ctx) {
   const visibleRows = () =>
     data.tasks.filter((t) => {
       if (kindFilter && t.kind !== kindFilter) return false;
+      if (inTrash()) return true;
       if (filter === 'pending') return t.status === 'queued' || t.status === 'running';
       if (filter === 'success') return t.status === 'success';
       if (filter === 'failed') return t.status === 'failed';
@@ -231,15 +235,23 @@ export default async function render(el, ctx) {
     document.getElementById('c-pending').textContent = data.counts?.pending || 0;
     document.getElementById('c-success').textContent = data.counts?.success || 0;
     document.getElementById('c-failed').textContent = data.counts?.failed || 0;
+    document.getElementById('c-trash').textContent = data.counts?.trash || 0;
     document.getElementById('tk-oss').textContent = data.oss_enabled ? '对象存储已启用' : '对象存储未启用';
     document.getElementById('tk-oss').className = `tag ${data.oss_enabled ? 'green' : ''}`;
-    document.getElementById('tk-sub').textContent = `${data.tasks.length} 条 · 最近在前`;
+    document.getElementById('tk-sub').textContent = inTrash()
+      ? `${data.tasks.length} 条 · 删除时间在前`
+      : `${data.tasks.length} 条 · 最近在前`;
+    const clearBtn = document.getElementById('tk-clear');
+    clearBtn.innerHTML = inTrash() ? `${icon('trash')}清空回收站` : `${icon('trash')}清空`;
+    clearBtn.title = inTrash() ? '彻底删掉回收站里的记录，删了就找不回来' : '记录移入回收站，可以还原';
 
     const rows = visibleRows();
 
     const host = document.getElementById('tk-body');
     if (!rows.length) {
-      host.innerHTML = `<div class="empty">${icon('film')}<h3>还没有任务记录</h3><p>用调试台出图 / 提交视频任务，或让业务侧调用 /v1/images、/v1/videos，都会落在这里。</p></div>`;
+      host.innerHTML = inTrash()
+        ? `<div class="empty">${icon('trash')}<h3>回收站是空的</h3><p>删掉的记录会先放这里，随时能还原；确认不要了再清空。</p></div>`
+        : `<div class="empty">${icon('film')}<h3>还没有任务记录</h3><p>用调试台出图 / 提交视频任务，或让业务侧调用 /v1/images、/v1/videos，都会落在这里。</p></div>`;
       return;
     }
 
@@ -275,16 +287,21 @@ export default async function render(el, ctx) {
                 : ''
             }
             ${
-              t.poll_suffix
+              !inTrash() && t.poll_suffix
                 ? `<button class="icon-btn" data-refresh="${t.id}" title="向上游刷新状态" aria-label="刷新状态">${icon('refresh')}</button>`
                 : ''
             }
             ${
-              t.media_url && data.oss_enabled && !t.stored_url
+              !inTrash() && t.media_url && data.oss_enabled && !t.stored_url
                 ? `<button class="icon-btn" data-store="${t.id}" title="转存到对象存储" aria-label="转存到对象存储">${icon('upload')}</button>`
                 : ''
             }
-            <button class="icon-btn danger" data-del="${t.id}" title="删除这条记录（不动上游产物）" aria-label="删除记录">${icon('trash')}</button>
+            ${
+              inTrash()
+                ? `<button class="icon-btn" data-restore="${t.id}" title="还原这条记录" aria-label="还原">${icon('refresh')}</button>
+                   <button class="icon-btn danger" data-purge="${t.id}" title="永久删除（找不回来）" aria-label="永久删除">${icon('trash')}</button>`
+                : `<button class="icon-btn danger" data-del="${t.id}" title="移入回收站（可还原，不动上游产物）" aria-label="移入回收站">${icon('trash')}</button>`
+            }
           </div>
         </td>
       </tr>`,
@@ -332,10 +349,56 @@ export default async function render(el, ctx) {
     );
     host.querySelectorAll('[data-del]').forEach((btn) =>
       btn.addEventListener('click', async () => {
-        await api('/admin/api/tasks', { method: 'DELETE', body: { ids: [Number(btn.dataset.del)] } });
-        data = await api('/admin/api/tasks?limit=80');
-        draw();
-        toast('记录已删除');
+        const id = Number(btn.dataset.del);
+        const row = data.tasks.find((x) => x.id === id);
+        const sure = await confirmDialog({
+          title: '移入回收站',
+          message: `这条记录会先放进回收站，随时能还原。上游已经生成好的产物和对象存储里的文件都不会动。${row?.model ? `（${row.model}）` : ''}`,
+          confirmText: '移入回收站',
+          danger: true,
+        });
+        if (!sure) return;
+        try {
+          await api('/admin/api/tasks', { method: 'DELETE', body: { ids: [id] } });
+          data = await load();
+          draw();
+          toast('已移入回收站');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      }),
+    );
+    host.querySelectorAll('[data-restore]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/admin/api/tasks/${btn.dataset.restore}/restore`, { method: 'POST' });
+          data = await load();
+          draw();
+          toast('已还原到任务记录');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      }),
+    );
+    host.querySelectorAll('[data-purge]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.purge);
+        const row = data.tasks.find((x) => x.id === id);
+        const sure = await confirmDialog({
+          title: '永久删除这条记录',
+          message: `删掉以后找不回来，回收站里也不会再有。${row?.model ? `（${row.model}）` : ''}已经在对象存储里的产物文件不会被删除。`,
+          confirmText: '永久删除',
+          danger: true,
+        });
+        if (!sure) return;
+        try {
+          await api('/admin/api/tasks/purge', { method: 'POST', body: { ids: [id] } });
+          data = await load();
+          draw();
+          toast('已永久删除');
+        } catch (err) {
+          toast(err.message, 'err');
+        }
       }),
     );
   };
@@ -352,9 +415,14 @@ export default async function render(el, ctx) {
   };
 
   document.querySelectorAll('#tk-filter [data-filter]').forEach((btn) =>
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       filter = btn.dataset.filter;
       document.querySelectorAll('#tk-filter [data-filter]').forEach((b) => b.classList.toggle('on', b === btn));
+      try {
+        data = await load();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
       draw();
     }),
   );
@@ -376,7 +444,7 @@ export default async function render(el, ctx) {
   });
 
   document.getElementById('tk-reload').addEventListener('click', async () => {
-    data = await api('/admin/api/tasks?limit=80');
+    data = await load();
     draw();
     toast('已重新加载');
   });
@@ -401,18 +469,33 @@ export default async function render(el, ctx) {
     toast(`已刷新 ${done} 条，其中 ${moved} 条完成`);
   });
 
+  /* 清空：普通视图是「全部移入回收站」，回收站视图才是真删（再确认一次） */
   document.getElementById('tk-clear').addEventListener('click', async () => {
+    if (inTrash()) {
+      const sure = await confirmDialog({
+        title: '清空回收站',
+        message: '回收站里的记录会被彻底删除，之后再也找不回来。对象存储里已经转存的产物文件不会被删除。',
+        confirmText: '全部删掉',
+        danger: true,
+      });
+      if (!sure) return;
+      const res = await api('/admin/api/tasks/purge', { method: 'POST', body: {} });
+      data = await load();
+      draw();
+      toast(`回收站已清空（${res.removed || 0} 条）`);
+      return;
+    }
     const sure = await confirmDialog({
       title: '清空任务记录',
-      message: '只删这里的留档，上游已经生成好的产物和 OSS 里的文件都不会动。',
-      confirmText: '清空',
+      message: '所有记录会先移入回收站，随时能还原；上游已经生成好的产物和对象存储里的文件都不会动。',
+      confirmText: '全部移入回收站',
       danger: true,
     });
     if (!sure) return;
     const res = await api('/admin/api/tasks', { method: 'DELETE', body: {} });
-    data = await api('/admin/api/tasks?limit=80');
+    data = await load();
     draw();
-    toast(`已清空 ${res.removed || 0} 条记录`);
+    toast(`已移入回收站 ${res.moved || 0} 条`);
   });
 
   draw();

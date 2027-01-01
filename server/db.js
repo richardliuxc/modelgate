@@ -116,7 +116,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_ts ON media_tasks(ts DESC);
 
 /* ---------- 版本化迁移：新用户建库即最新，老用户按 version 逐步升级 ---------- */
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 function tableColumns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -205,6 +205,12 @@ function migrate() {
   if (current < 8) {
     addColumnIfMissing('providers', 'protocol', "TEXT NOT NULL DEFAULT 'openai'");
     db.exec('PRAGMA user_version = 8');
+  }
+
+  /* v9：0.2.7 —— 任务记录的删除先进回收站（只标记，不立刻抹掉），可以还原 */
+  if (current < 9) {
+    addColumnIfMissing('media_tasks', 'deleted_at', 'INTEGER NOT NULL DEFAULT 0');
+    db.exec('PRAGMA user_version = 9');
   }
 }
 

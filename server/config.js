@@ -66,7 +66,7 @@ export const PORT = Number(process.env.PORT || 8812);
  */
 export const HOST = process.env.HOST || '127.0.0.1';
 export const IS_LOOPBACK = ['127.0.0.1', 'localhost', '::1'].includes(HOST);
-export const VERSION = '0.2.6';
+export const VERSION = '0.2.7';
 export const MIN_NODE_MAJOR = 26;
 
 /** 启动自检：版本不够就给中文指引后退出，而不是抛一段看不懂的堆栈 */

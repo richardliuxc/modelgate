@@ -1001,7 +1001,8 @@ export function registerAdmin(router) {
     const limit = Math.min(Number(url.searchParams.get('limit')) || 50, 200);
     const status = url.searchParams.get('status');
     const kind = url.searchParams.get('kind');
-    const where = [];
+    const trash = url.searchParams.get('trash') === '1';
+    const where = [trash ? 'deleted_at > 0' : 'deleted_at = 0'];
     const params = [];
     if (status === 'pending') where.push("status IN ('queued','running')");
     else if (status) {
@@ -1013,18 +1014,20 @@ export function registerAdmin(router) {
       params.push(kind);
     }
     const rows = q.all(
-      `SELECT * FROM media_tasks ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ts DESC LIMIT ?`,
+      `SELECT * FROM media_tasks WHERE ${where.join(' AND ')} ORDER BY ${trash ? 'deleted_at DESC' : 'ts DESC'} LIMIT ?`,
       ...params,
       limit,
     );
+    /* 顶部计数只看「还在的」；回收站单独一个数 */
     const counts = q.get(
-      `SELECT SUM(CASE WHEN status IN ('queued','running') THEN 1 ELSE 0 END) AS pending,
-              SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success,
-              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-              COUNT(*) AS total
+      `SELECT SUM(CASE WHEN deleted_at = 0 AND status IN ('queued','running') THEN 1 ELSE 0 END) AS pending,
+              SUM(CASE WHEN deleted_at = 0 AND status = 'success' THEN 1 ELSE 0 END) AS success,
+              SUM(CASE WHEN deleted_at = 0 AND status = 'failed' THEN 1 ELSE 0 END) AS failed,
+              SUM(CASE WHEN deleted_at = 0 THEN 1 ELSE 0 END) AS total,
+              SUM(CASE WHEN deleted_at > 0 THEN 1 ELSE 0 END) AS trash
          FROM media_tasks`,
     ) || {};
-    return ok(res, { tasks: rows, counts, oss_enabled: Boolean(getOss().enabled) });
+    return ok(res, { tasks: rows, counts, trash, oss_enabled: Boolean(getOss().enabled) });
   });
 
   router.post('/admin/api/tasks/:id/refresh', async (req, res) => {
@@ -1069,17 +1072,44 @@ export function registerAdmin(router) {
     }
   });
 
+  /* 删除先进回收站：只打时间戳，产物和 OSS 里的文件都不动，随时能还原 */
   router.delete('/admin/api/tasks', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req).catch(() => ({}));
+    const ids = Array.isArray(body.ids) ? body.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : [];
+    const now = Date.now();
+    if (ids.length) {
+      const placeholders = ids.map(() => '?').join(', ');
+      const before = q.get(`SELECT COUNT(*) AS c FROM media_tasks WHERE deleted_at = 0 AND id IN (${placeholders})`, ...ids)?.c || 0;
+      q.run(`UPDATE media_tasks SET deleted_at = ? WHERE deleted_at = 0 AND id IN (${placeholders})`, now, ...ids);
+      return ok(res, { moved: before });
+    }
+    const before = q.get('SELECT COUNT(*) AS c FROM media_tasks WHERE deleted_at = 0')?.c || 0;
+    q.run('UPDATE media_tasks SET deleted_at = ? WHERE deleted_at = 0', now);
+    return ok(res, { moved: before });
+  });
+
+  router.post('/admin/api/tasks/:id/restore', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const task = getTask(req.params.id);
+    if (!task) return fail(res, 404, '任务不存在');
+    q.run('UPDATE media_tasks SET deleted_at = 0 WHERE id = ?', Number(req.params.id));
+    return ok(res, { restored: 1 });
+  });
+
+  /* 真正抹掉：只对已经在回收站里的记录生效，避免误点到「永久删除」把还在的记录删了 */
+  router.post('/admin/api/tasks/purge', async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const body = await readJson(req).catch(() => ({}));
     const ids = Array.isArray(body.ids) ? body.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : [];
     if (ids.length) {
       const placeholders = ids.map(() => '?').join(', ');
-      q.run(`DELETE FROM media_tasks WHERE id IN (${placeholders})`, ...ids);
-      return ok(res, { removed: ids.length });
+      const before = q.get(`SELECT COUNT(*) AS c FROM media_tasks WHERE deleted_at > 0 AND id IN (${placeholders})`, ...ids)?.c || 0;
+      q.run(`DELETE FROM media_tasks WHERE deleted_at > 0 AND id IN (${placeholders})`, ...ids);
+      return ok(res, { removed: before });
     }
-    const before = q.get('SELECT COUNT(*) AS c FROM media_tasks')?.c || 0;
-    q.run('DELETE FROM media_tasks');
+    const before = q.get('SELECT COUNT(*) AS c FROM media_tasks WHERE deleted_at > 0')?.c || 0;
+    q.run('DELETE FROM media_tasks WHERE deleted_at > 0');
     return ok(res, { removed: before });
   });
 
