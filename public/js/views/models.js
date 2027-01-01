@@ -7,7 +7,9 @@ export default async function render(el, ctx) {
   const [{ models }, { providers }] = await Promise.all([api('/admin/api/models'), api('/admin/api/providers')]);
   let kindFilter = 'all';
   let keyword = '';
-  let providerFilter = '';
+  /* 从通道卡片的「模型 N」跳过来时带上 provider，直接只看这条通道 */
+  const presetProvider = ctx.query?.get('provider') || '';
+  let providerFilter = providers.some((p) => String(p.id) === presetProvider) ? presetProvider : '';
   const selected = new Set();
 
   const kindOptions = ['all', ...MODEL_KINDS, PENDING];
@@ -39,7 +41,7 @@ export default async function render(el, ctx) {
       </div>
       <select class="select" id="provider-filter" style="width:180px">
         <option value="">全部通道</option>
-        ${providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
+        ${providers.map((p) => `<option value="${esc(p.id)}" ${String(p.id) === providerFilter ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
       </select>
       <span class="spacer"></span>
       <button class="btn" id="bulk-price">${icon('wallet')}批量定价</button>

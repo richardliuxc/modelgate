@@ -75,9 +75,12 @@ function providerCard(p) {
         <span class="tag ${p.kind === 'chat' ? 'blue' : p.kind === 'image' ? 'accent' : ''}">${icon(KIND_ICON[p.kind] || 'cube')}${KIND_LABEL[p.kind] || p.kind}</span>
       </div>
       <div class="row" style="gap:18px;font-size:12px;color:var(--text-3)">
-        <span title="${p.model_count ? '' : '还没把上游模型导入模型库：点下面的「拉取模型」勾选后导入'}">模型 <b style="color:var(--text-2)" class="tnum">${p.model_count}</b>${
-          p.model_count ? '' : '<span class="muted" style="font-size:11px"> · 未导入</span>'
-        }</span>
+        ${
+          /* 模型数做成入口：导入几十上百个模型后，想核对某条通道的模型不必再自己翻列表筛选 */
+          p.model_count
+            ? `<span><a class="stat-link" href="#/models?provider=${esc(p.id)}" title="去模型库只看这条通道的模型">模型 <b class="tnum">${p.model_count}</b></a></span>`
+            : `<span title="还没把上游模型导入模型库：点下面的「拉取模型」勾选后导入">模型 <b style="color:var(--text-2)" class="tnum">0</b><span class="muted" style="font-size:11px"> · 未导入</span></span>`
+        }
         <span>延迟 <b style="color:var(--text-2)" class="tnum">${p.last_latency ? fmtMs(p.last_latency) : '—'}</b></span>
         <span>检测 <b style="color:var(--text-2)">${p.last_checked ? timeAgo(p.last_checked) : '—'}</b></span>
         <span>Key <b class="mono" style="color:var(--text-2)">${p.has_key ? esc(p.key_masked) : '未填'}</b></span>
@@ -393,6 +396,7 @@ async function openDiscover(provider, ctx) {
   }
   const models = data.models;
   const selected = new Set(models.filter((m) => !m.imported).map((m) => m.name));
+  const importedNames = new Set(models.filter((m) => m.imported).map((m) => m.name));
   /* 上游只给模型名，服务端已按名字推断过类型；这里预选推断结果，认不出来才跟通道走 */
   const suggested = Object.fromEntries(models.map((m) => [m.name, m.kind || provider.kind]));
   const confidenceOf = Object.fromEntries(models.map((m) => [m.name, m.kind_confidence || 'high']));
@@ -416,9 +420,17 @@ async function openDiscover(provider, ctx) {
     body: models.length
       ? `<div class="row" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
            <input class="input" data-search placeholder="搜索模型名" style="height:28px;width:200px;font-size:12.5px" />
+           ${
+             importedNames.size
+               ? `<label class="mini-check" title="上游上新时，勾上它就能直接挑出还没导入的模型">
+                    <input type="checkbox" data-only-new />
+                    <span>仅看未导入<i class="mini-check-count">${models.length - importedNames.size}</i></span>
+                  </label>`
+               : ''
+           }
            <span class="spacer"></span>
-           <button class="btn xs" data-all>全选</button>
-           <button class="btn xs" data-none>清空</button>
+           <button class="btn xs" data-all title="勾选当前筛选结果">全选</button>
+           <button class="btn xs" data-none title="取消勾选当前筛选结果">清空</button>
            <button class="btn xs" data-reset title="把每行的类型恢复成按模型名识别出来的结果">按识别结果重置</button>
          </div>
          <div class="row small muted" style="margin-bottom:10px;gap:10px;flex-wrap:wrap">
@@ -441,6 +453,7 @@ async function openDiscover(provider, ctx) {
                </div>`,
              )
              .join('')}
+           <div class="pick-empty" data-list-empty hidden>这个筛选下没有模型</div>
          </div>`
       : `<div class="empty">${icon('cube')}<h3>上游没有返回模型</h3><p>有些服务不开放 /models，可以在上游文档里查模型名后在「模型库」手动登记。</p></div>`,
     foot: `<span class="left" data-count>已选 ${selected.size} 个</span>
@@ -476,12 +489,25 @@ async function openDiscover(provider, ctx) {
           sync();
         });
       });
-      panel.querySelector('[data-search]')?.addEventListener('input', (e) => {
-        const kw = e.currentTarget.value.trim().toLowerCase();
+      /* 搜索与「仅看未导入」共用一次过滤，避免两个条件互相覆盖 */
+      const applyFilter = () => {
+        const kw = (panel.querySelector('[data-search]')?.value || '').trim().toLowerCase();
+        const onlyNewEl = panel.querySelector('[data-only-new]');
+        const onlyNew = Boolean(onlyNewEl?.checked);
+        /* 用类名而不是 :has() 上色，旧 WebKit 也能正确显示选中态 */
+        onlyNewEl?.closest('.mini-check')?.classList.toggle('on', onlyNew);
+        let shown = 0;
         panel.querySelectorAll('[data-row]').forEach((row) => {
-          row.style.display = !kw || row.dataset.row.toLowerCase().includes(kw) ? '' : 'none';
+          const name = row.dataset.row || '';
+          const hit = (!kw || name.toLowerCase().includes(kw)) && (!onlyNew || !importedNames.has(name));
+          row.style.display = hit ? '' : 'none';
+          if (hit) shown += 1;
         });
-      });
+        const emptyEl = panel.querySelector('[data-list-empty]');
+        if (emptyEl) emptyEl.hidden = shown > 0;
+      };
+      panel.querySelector('[data-search]')?.addEventListener('input', applyFilter);
+      panel.querySelector('[data-only-new]')?.addEventListener('change', applyFilter);
       panel.querySelector('[data-reset]')?.addEventListener('click', () => {
         for (const m of models) {
           kinds[m.name] = suggested[m.name];
@@ -492,15 +518,18 @@ async function openDiscover(provider, ctx) {
         }
         sync();
       });
+      /* 有搜索或「仅看未导入」时，全选/清空只作用于当前可见的行，避免看不见的地方被一起勾上 */
+      const visibleBoxes = () =>
+        [...panel.querySelectorAll('[data-model]:not([disabled])')].filter((cb) => cb.closest('[data-row]')?.style.display !== 'none');
       panel.querySelector('[data-all]')?.addEventListener('click', () => {
-        panel.querySelectorAll('[data-model]:not([disabled])').forEach((cb) => {
+        visibleBoxes().forEach((cb) => {
           cb.checked = true;
           selected.add(cb.dataset.model);
         });
         sync();
       });
       panel.querySelector('[data-none]')?.addEventListener('click', () => {
-        panel.querySelectorAll('[data-model]:not([disabled])').forEach((cb) => {
+        visibleBoxes().forEach((cb) => {
           cb.checked = false;
           selected.delete(cb.dataset.model);
         });

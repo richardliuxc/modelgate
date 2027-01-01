@@ -183,6 +183,7 @@ console.log(resp.choices[0].message.content);`,
       <div id="demo-blocks" style="display:flex;flex-direction:column;gap:16px"></div>
     </div>
 
+    <div style="align-self:stretch">
     <div class="card" style="position:sticky;top:88px">
       <div class="card-head"><h2>错误码</h2></div>
       <div class="card-body" style="display:flex;flex-direction:column;gap:10px">
@@ -201,6 +202,7 @@ console.log(resp.choices[0].message.content);`,
           )
           .join('')}
       </div>
+    </div>
     </div>
   </div>`;
 

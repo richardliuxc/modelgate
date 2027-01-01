@@ -22,9 +22,12 @@ export default async function render(el, ctx) {
       <div class="label">${icon('bolt')} 今日请求</div>
       <div class="value">${fmtInt(today.requests)}<small>次</small></div>
       <div class="foot">${
-        reqDelta === null
-          ? '<span class="muted">昨天没有记录</span>'
-          : `<span class="delta ${reqDelta >= 0 ? 'up' : 'down'}">${reqDelta >= 0 ? '↑' : '↓'} ${Math.abs(reqDelta).toFixed(1)}%</span><span>较昨日</span>`
+        /* 跨日时今日还是 0，这时候算出来的 -100% 会满眼红字，看着像网关挂了，改成中性提示 */
+        !today.requests
+          ? '<span class="muted">今日暂无请求</span>'
+          : reqDelta === null
+            ? '<span class="muted">昨天没有记录</span>'
+            : `<span class="delta ${reqDelta >= 0 ? 'up' : 'down'}">${reqDelta >= 0 ? '↑' : '↓'} ${Math.abs(reqDelta).toFixed(1)}%</span><span>较昨日</span>`
       }</div>
     </div>
     <div class="card kpi">
@@ -41,9 +44,11 @@ export default async function render(el, ctx) {
       <div class="label">${icon('cube')} 今日 Token</div>
       <div class="value">${fmtNum(today.tokens)}</div>
       <div class="foot">${
-        tokenDelta === null
+        !today.tokens
           ? '<span class="muted">按上游返回的 usage 统计</span>'
-          : `<span class="delta ${tokenDelta >= 0 ? 'up' : 'down'}">${tokenDelta >= 0 ? '↑' : '↓'} ${Math.abs(tokenDelta).toFixed(1)}%</span><span>较昨日</span>`
+          : tokenDelta === null
+            ? '<span class="muted">昨天没有记录</span>'
+            : `<span class="delta ${tokenDelta >= 0 ? 'up' : 'down'}">${tokenDelta >= 0 ? '↑' : '↓'} ${Math.abs(tokenDelta).toFixed(1)}%</span><span>较昨日</span>`
       }</div>
     </div>
   </div>

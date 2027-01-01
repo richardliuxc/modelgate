@@ -264,7 +264,10 @@ async function checkUpdateBar() {
 }
 
 async function route() {
-  const key = (location.hash.replace(/^#\/?/, '') || 'overview').split('?')[0];
+  /* 支持 #/models?provider=xx 这种带参数的页内跳转（通道卡片上的模型数就是入口） */
+  const raw = location.hash.replace(/^#\/?/, '') || 'overview';
+  const [key, queryPart] = raw.split('?');
+  const query = new URLSearchParams(queryPart || '');
   const target = ROUTES[key] ? key : 'overview';
   state.route = target;
   const conf = ROUTES[target];
@@ -279,7 +282,7 @@ async function route() {
   const page = document.getElementById('page');
   page.innerHTML = `<div class="card"><div class="card-body"><div class="skeleton" style="height:120px;border-radius:10px;background:rgba(255,255,255,.03)"></div></div></div>`;
   try {
-    await conf.render(page, { state, baseUrl, refresh: route });
+    await conf.render(page, { state, baseUrl, refresh: route, query });
   } catch (err) {
     if (err.status === 401) {
       state.meta = { ...state.meta, authenticated: false };
