@@ -1,6 +1,6 @@
 [package]
 name = "modelgate-desktop"
-version = "0.2.2"
+version = "0.2.3"
 license = "MIT"
 description = "ModelGate 桌面端：本地起一个小网关，界面用系统 WebView 打开本地控制台"
 authors = ["ModelGate contributors"]

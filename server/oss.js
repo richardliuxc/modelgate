@@ -30,7 +30,10 @@ function baseUrl(oss, bucket = oss.bucket) {
   const host = endpointHost(oss.endpoint);
   if (!host) throw new Error('请先填写 Endpoint');
   const scheme = /^https?:\/\//.test(oss.endpoint) ? oss.endpoint.split(':')[0] : 'https';
-  return `${scheme}://${host}/${bucket || ''}`;
+  /* 走三级域名（virtual-hosted）：新版桶已经禁止 https://endpoint/bucket 这种路径式访问，
+     会直接返回 SecondLevelDomainForbidden。CanonicalizedResource 仍是 /bucket/key，签名不受影响。 */
+  if (bucket && !host.startsWith(`${bucket}.`)) return `${scheme}://${bucket}.${host}`;
+  return `${scheme}://${host}`;
 }
 
 export async function testOss(oss) {
@@ -38,15 +41,17 @@ export async function testOss(oss) {
     return { ok: false, message: 'Endpoint / Bucket / AccessKey / SecretKey 四项都要填' };
   }
   const date = httpDate();
+  /* 别用 ?bucketInfo：最小权限的 RAM 子账号通常没给 GetBucketInfo，会误报 AccessDenied。
+     改用列一次对象（GET 桶根）探活，只要 PutObject/ListObjects 这条链路通就算连接正常。 */
   const signature = sign({
     method: 'GET',
     bucket: oss.bucket,
     key: '',
-    query: '?bucketInfo',
+    query: '',
     date,
     secret: oss.secret_key,
   });
-  const url = `${baseUrl(oss)}/?bucketInfo`;
+  const url = `${baseUrl(oss)}/`;
   const started = Date.now();
   try {
     const res = await fetch(url, {
@@ -67,9 +72,9 @@ export async function testOss(oss) {
         message: extractOssError(text) || `OSS 返回 ${res.status}`,
       };
     }
-    const location = /<Location>([^<]+)<\/Location>/.exec(text)?.[1] || '';
     const name = /<Name>([^<]+)<\/Name>/.exec(text)?.[1] || oss.bucket;
-    return { ok: true, latency, bucket: name, location, message: '连接成功' };
+    const objects = (text.match(/<Key>/g) || []).length;
+    return { ok: true, latency, bucket: name, location: '', objects, message: `连接成功（桶内前 ${objects} 个对象可见）` };
   } catch (err) {
     return { ok: false, message: err?.name === 'TimeoutError' ? '连接超时（15s）' : String(err?.message || err) };
   }
