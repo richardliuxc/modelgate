@@ -1,4 +1,4 @@
-import { api, icon, esc, toast, promptDialog, fmtMs, KIND_LABEL } from '../core.js';
+import { api, icon, esc, toast, promptDialog, fmtMs, KIND_LABEL, copyText } from '../core.js';
 
 /* 调试台：不经过对外 Key，用管理会话直接打上游。
    目的只有一个——新接一条通道 / 新上一个模型时，不用切终端就能验收。 */
@@ -620,10 +620,7 @@ function paintImage(host, models, ctx) {
         : `<div class="test-msg err">${icon('alert')}上游没有返回可用的图片地址，原样响应：<pre class="snippet" style="margin-top:8px">${esc(
             JSON.stringify(res.raw, null, 2).slice(0, 1200),
           )}</pre></div>`;
-      host.querySelector('#ip-copy')?.addEventListener('click', async () => {
-        await navigator.clipboard.writeText(url);
-        toast('图片链接已复制');
-      });
+      host.querySelector('#ip-copy')?.addEventListener('click', () => copyText(url, '图片链接已复制'));
     } catch (err) {
       host.querySelector('#ip-result').innerHTML = `<div class="test-msg err">${icon('alert')}${esc(err.message)}</div>`;
     } finally {

@@ -49,18 +49,41 @@ export function toast(message, type = 'ok', ms = 2600) {
 }
 
 export async function copyText(text, label = '已复制') {
+  const value = String(text ?? '');
+  if (!value) {
+    toast('没有可复制的内容', 'err');
+    return false;
+  }
+  /* 先用异步剪贴板；桌面壳里偶尔没有权限或被拦截，退回选中复制；
+     两条都不行就把内容放进输入框让用户自己按 ⌘C，别静默失败 */
   try {
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(value);
     toast(label);
+    return true;
   } catch {
+    /* 继续走兜底 */
+  }
+  try {
     const ta = document.createElement('textarea');
-    ta.value = text;
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
+    ta.setSelectionRange(0, value.length);
+    const ok = document.execCommand('copy');
     ta.remove();
-    toast(label);
+    if (ok) {
+      toast(label);
+      return true;
+    }
+  } catch {
+    /* 落到最后的提示 */
   }
+  const close = promptDialog({ title: '复制链接', message: '自动复制被系统拦下了，内容已选中，按 ⌘C / Ctrl+C 即可。', label: '内容', value, confirmText: '关闭' });
+  return false;
 }
 
 /* ---------- 弹窗 ---------- */

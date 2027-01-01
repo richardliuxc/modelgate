@@ -1041,6 +1041,34 @@ export function registerAdmin(router) {
     return ok(res, { url: result.url, task: getTask(req.params.id) });
   });
 
+  /* 产物下载：由网关本地中转一次，文件名和 Content-Disposition 我们自己定。
+     桌面壳把「外链导航」交给系统浏览器，图片链接一被导航就会变成静默下载；
+     所以预览只管预览，真要落盘就走这个接口，用户点哪个存哪个 */
+  router.get('/admin/api/tasks/:id/download', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const task = getTask(req.params.id);
+    if (!task) return fail(res, 404, '任务不存在');
+    const source = task.stored_url || task.media_url;
+    if (!source) return fail(res, 400, '这条任务还没有产物');
+    try {
+      const upstream = await fetch(source, { signal: AbortSignal.timeout(60000) });
+      if (!upstream.ok) return fail(res, 502, `取产物失败：${upstream.status}`);
+      const type = upstream.headers.get('content-type') || (task.kind === 'video' ? 'video/mp4' : 'image/png');
+      const ext = type.includes('mp4') || type.includes('video') ? 'mp4' : type.includes('jpeg') ? 'jpg' : type.includes('webp') ? 'webp' : 'png';
+      const name = `${task.kind}-${task.id}-${new Date(task.ts).toISOString().slice(0, 10)}.${ext}`;
+      res.writeHead(200, {
+        'Content-Type': type,
+        'Content-Disposition': `attachment; filename="${name}"`,
+        'Content-Length': upstream.headers.get('content-length') || '',
+        'Cache-Control': 'no-store',
+      });
+      const body = Buffer.from(await upstream.arrayBuffer());
+      return res.end(body);
+    } catch (err) {
+      return fail(res, 502, `取产物失败：${err?.message || err}`);
+    }
+  });
+
   router.delete('/admin/api/tasks', async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const body = await readJson(req).catch(() => ({}));

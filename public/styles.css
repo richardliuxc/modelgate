@@ -862,6 +862,31 @@ table.data tr.picked td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 }
 td.task-media { vertical-align: top; }
 
+/* 缩略图按钮：点开应用内预览，不再是「外链导航 → 静默下载」 */
+.thumb-btn {
+  position: relative; display: inline-block; padding: 0; border: 0; background: none;
+  cursor: zoom-in; line-height: 0; border-radius: 8px;
+}
+.thumb-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.thumb-badge {
+  position: absolute; left: 6px; bottom: 6px; display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 6px; font-size: 11px; line-height: 1.4; border-radius: 6px;
+  color: var(--text-1); background: rgba(12, 14, 18, 0.72); border: 1px solid rgba(255, 255, 255, 0.14);
+  opacity: 0; transform: translateY(3px); transition: opacity 0.15s ease, transform 0.15s ease;
+  pointer-events: none;
+}
+.thumb-badge svg { width: 12px; height: 12px; }
+.thumb-btn:hover .thumb-badge, .thumb-btn:focus-visible .thumb-badge { opacity: 1; transform: translateY(0); }
+
+/* 灯箱：stage 固定高度，图片按 zoom 缩放，超出的部分可滚动 */
+.lb-stage {
+  display: flex; align-items: center; justify-content: center;
+  min-height: 46vh; max-height: 62vh; overflow: auto; padding: 6px;
+  border-radius: 12px; background: rgba(0, 0, 0, 0.45); border: 1px solid var(--line);
+}
+.lb-image { max-width: 100%; max-height: 60vh; object-fit: contain; transition: transform 0.12s ease; }
+.lb-video { max-width: 100%; max-height: 60vh; border-radius: 10px; background: #000; }
+
 /* 调试台的模型选择器：原生 select 在 90+ 模型时不可用，换成可搜索弹出面板 */
 .input-group { display: flex; align-items: center; gap: 6px; }
 .input-group .input { flex: 1; min-width: 0; }

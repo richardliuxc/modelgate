@@ -1,4 +1,130 @@
-import { api, icon, esc, toast, fmtInt, fmtMs, fmtTime, timeAgo, confirmDialog } from '../core.js';
+import { api, icon, esc, toast, fmtInt, fmtMs, fmtTime, timeAgo, confirmDialog, modal, copyText } from '../core.js';
+
+/* ---------- 产物预览 / 下载 / 外链 ---------- */
+
+const productUrlOf = (t) => t.stored_url || t.media_url;
+
+/* 下载走网关自己的接口：文件名和 Content-Disposition 由网关给，
+   桌面壳不用把外链交给系统浏览器，也就不会出现「点一下直接飞进下载目录」 */
+async function downloadTask(id, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/admin/api/tasks/${id}/download`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`下载失败：${res.status}`);
+    const blob = await res.blob();
+    const disposition = res.headers.get('content-disposition') || '';
+    const nameMatch = /filename="?([^";]+)"?/.exec(disposition);
+    const name = nameMatch ? nameMatch[1] : `modelgate-${id}`;
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 4000);
+    toast('已开始下载');
+  } catch (err) {
+    toast(err.message, 'err', 4000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* 「外链」是显式动作：交给系统浏览器打开，桌面上点预览不会走到这里 */
+function openExternal(url) {
+  if (!url) return;
+  window.open(url, '_blank', 'noopener');
+}
+
+/* 应用内灯箱：图片可缩放、可切上一张/下一张、能复制链接和下载；视频给播放器 */
+function openLightbox(items, start) {
+  let index = Math.max(0, Math.min(start, items.length - 1));
+  let zoom = 1;
+
+  const renderBody = () => {
+    const t = items[index];
+    const url = productUrlOf(t);
+    if (!url) return '<div class="empty"><p>这条任务还没有产物</p></div>';
+    if (t.kind === 'video') {
+      return `<div class="lb-stage">
+        <video class="lb-video" src="${esc(url)}" controls autoplay playsinline></video>
+      </div>`;
+    }
+    return `<div class="lb-stage"><img class="lb-image" src="${esc(url)}" alt="产物" style="transform:scale(${zoom})" /></div>`;
+  };
+
+  const renderFoot = () => {
+    const t = items[index];
+    const url = productUrlOf(t);
+    const isVideo = t.kind === 'video';
+    return `<span class="left small muted">${esc(t.model)} · ${esc(t.provider_name)} · ${fmtTime(t.ts)}${t.stored_url ? ' · 已转存对象存储' : ''}</span>
+      ${items.length > 1 ? `<button class="btn" data-lb-prev ${index === 0 ? 'disabled' : ''}>${icon('chevron')}上一张</button>
+      <button class="btn" data-lb-next ${index === items.length - 1 ? 'disabled' : ''}>下一张${icon('chevron')}</button>` : ''}
+      ${isVideo ? '' : `<button class="btn" data-lb-zoom-out>缩小</button><button class="btn" data-lb-zoom-in>放大</button>`}
+      <button class="btn" data-lb-copy>${icon('copy')}复制链接</button>
+      <button class="btn" data-lb-external>${icon('external')}浏览器打开</button>
+      <button class="btn primary" data-lb-download>${icon('download')}下载</button>`;
+  };
+
+  const close = modal({
+    title: '产物预览',
+    sub: `${index + 1} / ${items.length}`,
+    wide: true,
+    body: renderBody(),
+    foot: renderFoot(),
+    onMount(panel) {
+      const stage = panel.querySelector('.lb-stage');
+      const image = panel.querySelector('.lb-image');
+      const applyZoom = (next) => {
+        zoom = Math.min(4, Math.max(0.25, next));
+        if (image) image.style.transform = `scale(${zoom})`;
+      };
+      stage.addEventListener('wheel', (e) => {
+        if (!image) return;
+        e.preventDefault();
+        applyZoom(zoom + (e.deltaY < 0 ? 0.15 : -0.15));
+      }, { passive: false });
+      panel.querySelector('[data-lb-zoom-in]')?.addEventListener('click', () => applyZoom(zoom + 0.25));
+      panel.querySelector('[data-lb-zoom-out]')?.addEventListener('click', () => applyZoom(zoom - 0.25));
+      panel.querySelector('[data-lb-copy]')?.addEventListener('click', () => copyText(productUrlOf(items[index]), '产物外链已复制'));
+      panel.querySelector('[data-lb-external]')?.addEventListener('click', () => openExternal(productUrlOf(items[index])));
+      panel.querySelector('[data-lb-download]')?.addEventListener('click', (e) => downloadTask(items[index].id, e.currentTarget));
+      panel.querySelector('[data-lb-prev]')?.addEventListener('click', () => {
+        index = Math.max(0, index - 1);
+        zoom = 1;
+        close();
+        openLightbox(items, index);
+      });
+      panel.querySelector('[data-lb-next]')?.addEventListener('click', () => {
+        index = Math.min(items.length - 1, index + 1);
+        zoom = 1;
+        close();
+        openLightbox(items, index);
+      });
+      /* 键盘左右翻、Esc 关闭 */
+      const onKey = (e) => {
+        if (e.key === 'ArrowLeft' && index > 0) {
+          index -= 1;
+          zoom = 1;
+          close();
+          openLightbox(items, index);
+          document.removeEventListener('keydown', onKey);
+        } else if (e.key === 'ArrowRight' && index < items.length - 1) {
+          index += 1;
+          zoom = 1;
+          close();
+          openLightbox(items, index);
+          document.removeEventListener('keydown', onKey);
+        } else if (e.key === 'Escape') {
+          close();
+          document.removeEventListener('keydown', onKey);
+        }
+      };
+      document.addEventListener('keydown', onKey);
+    },
+  });
+}
 
 /* 任务记录：图像 / 视频这类异步任务的提交、状态、产物都在这。
    典型用途是「哪条视频任务卡住了」「转存到 OSS 成功了吗」。 */
@@ -21,6 +147,7 @@ export default async function render(el, ctx) {
         <button data-kind="video">视频</button>
       </div>
       <span class="spacer"></span>
+      <button class="btn" id="tk-copy-all" title="复制当前筛选下所有产物的外链，一行一个">${icon('copy')}复制全部链接</button>
       <button class="btn" id="tk-refresh-pending">${icon('refresh')}刷新进行中</button>
       <button class="btn" id="tk-reload">${icon('refresh')}重新加载</button>
       <button class="btn danger" id="tk-clear">${icon('trash')}清空</button>
@@ -40,15 +167,33 @@ export default async function render(el, ctx) {
     return `<span class="tag ${tone}">${esc(label)}${t.status_text ? ` · ${esc(t.status_text)}` : ''}</span>`;
   };
 
+  /* 缩略图只做「预览」：以前是 <a target="_blank">，桌面壳会把外链导航交给系统浏览器，
+     图片链接一到浏览器就静默落到下载目录。现在点击开应用内预览，下载单独一个按钮 */
   const mediaCell = (t) => {
     const url = t.stored_url || t.media_url;
     if (!url) return '<span class="muted small">—</span>';
     if (t.kind === 'video') {
-      return `<video class="task-thumb" src="${esc(url)}" controls preload="metadata"></video>
-        <div class="cell-sub"><a href="${esc(url)}" target="_blank" rel="noopener">打开原片</a></div>`;
+      return `<button type="button" class="thumb-btn" data-preview="${t.id}" title="点击预览播放（不会下载）">
+          <video class="task-thumb" src="${esc(url)}#t=0.1" preload="metadata" muted></video>
+          <span class="thumb-badge">${icon('film')}播放</span>
+        </button>`;
     }
-    return `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="task-thumb" src="${esc(url)}" loading="lazy" alt="产物" /></a>`;
+    return `<button type="button" class="thumb-btn" data-preview="${t.id}" title="点击预览大图（不会下载）">
+        <img class="task-thumb" src="${esc(url)}" loading="lazy" alt="产物" />
+        <span class="thumb-badge">${icon('eye')}预览</span>
+      </button>`;
   };
+
+  const productUrl = (t) => t.stored_url || t.media_url;
+
+  const visibleRows = () =>
+    data.tasks.filter((t) => {
+      if (kindFilter && t.kind !== kindFilter) return false;
+      if (filter === 'pending') return t.status === 'queued' || t.status === 'running';
+      if (filter === 'success') return t.status === 'success';
+      if (filter === 'failed') return t.status === 'failed';
+      return true;
+    });
 
   const draw = () => {
     document.getElementById('c-all').textContent = data.counts?.total || 0;
@@ -59,13 +204,7 @@ export default async function render(el, ctx) {
     document.getElementById('tk-oss').className = `tag ${data.oss_enabled ? 'green' : ''}`;
     document.getElementById('tk-sub').textContent = `${data.tasks.length} 条 · 最近在前`;
 
-    const rows = data.tasks.filter((t) => {
-      if (kindFilter && t.kind !== kindFilter) return false;
-      if (filter === 'pending') return t.status === 'queued' || t.status === 'running';
-      if (filter === 'success') return t.status === 'success';
-      if (filter === 'failed') return t.status === 'failed';
-      return true;
-    });
+    const rows = visibleRows();
 
     const host = document.getElementById('tk-body');
     if (!rows.length) {
@@ -97,22 +236,53 @@ export default async function render(el, ctx) {
         <td>
           <div class="row-actions">
             ${
+              productUrl(t)
+                ? `<button class="icon-btn" data-preview="${t.id}" title="预览（不下载）" aria-label="预览">${icon('eye')}</button>
+                   <button class="icon-btn" data-download="${t.id}" title="下载到本机（另存为文件）" aria-label="下载">${icon('download')}</button>
+                   <button class="icon-btn" data-copy="${t.id}" title="复制产物外链" aria-label="复制外链">${icon('copy')}</button>
+                   <button class="icon-btn" data-external="${t.id}" title="用系统浏览器打开原图 / 原片" aria-label="外部打开">${icon('external')}</button>`
+                : ''
+            }
+            ${
               t.poll_suffix
-                ? `<button class="icon-btn" data-refresh="${t.id}" title="向上游刷新状态">${icon('refresh')}</button>`
+                ? `<button class="icon-btn" data-refresh="${t.id}" title="向上游刷新状态" aria-label="刷新状态">${icon('refresh')}</button>`
                 : ''
             }
             ${
               t.media_url && data.oss_enabled && !t.stored_url
-                ? `<button class="icon-btn" data-store="${t.id}" title="转存到对象存储">${icon('upload')}</button>`
+                ? `<button class="icon-btn" data-store="${t.id}" title="转存到对象存储" aria-label="转存到对象存储">${icon('upload')}</button>`
                 : ''
             }
-            <button class="icon-btn danger" data-del="${t.id}" title="删除这条记录">${icon('trash')}</button>
+            <button class="icon-btn danger" data-del="${t.id}" title="删除这条记录（不动上游产物）" aria-label="删除记录">${icon('trash')}</button>
           </div>
         </td>
       </tr>`,
         )
         .join('')}</tbody></table></div>`;
 
+    const previewable = rows.filter((t) => productUrl(t));
+    host.querySelectorAll('[data-preview]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const id = Number(btn.dataset.preview);
+        const idx = previewable.findIndex((t) => t.id === id);
+        openLightbox(previewable, idx < 0 ? 0 : idx);
+      }),
+    );
+    host.querySelectorAll('[data-download]').forEach((btn) =>
+      btn.addEventListener('click', () => downloadTask(Number(btn.dataset.download), btn)),
+    );
+    host.querySelectorAll('[data-copy]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const t = data.tasks.find((x) => x.id === Number(btn.dataset.copy));
+        copyText(productUrl(t) || '', '产物外链已复制');
+      }),
+    );
+    host.querySelectorAll('[data-external]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const t = data.tasks.find((x) => x.id === Number(btn.dataset.external));
+        if (t) openExternal(productUrl(t));
+      }),
+    );
     host.querySelectorAll('[data-refresh]').forEach((btn) => btn.addEventListener('click', () => refreshOne(btn.dataset.refresh)));
     host.querySelectorAll('[data-store]').forEach((btn) =>
       btn.addEventListener('click', async () => {
@@ -164,6 +334,15 @@ export default async function render(el, ctx) {
       draw();
     }),
   );
+
+  document.getElementById('tk-copy-all').addEventListener('click', async () => {
+    const links = visibleRows()
+      .map((t) => productUrl(t))
+      .filter(Boolean);
+    if (!links.length) return toast('当前筛选下没有可复制的产物链接', 'err');
+    const unique = [...new Set(links)];
+    await copyText(unique.join('\n'), `已复制 ${unique.length} 条产物链接`);
+  });
 
   document.getElementById('tk-reload').addEventListener('click', async () => {
     data = await api('/admin/api/tasks?limit=80');
