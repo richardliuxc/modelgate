@@ -155,7 +155,8 @@ export function candidatesFor(model) {
   for (const entry of parseFailover(model.failover)) {
     const p = q.get('SELECT * FROM providers WHERE id = ?', entry.provider_id);
     if (!p || !p.enabled) continue;
-    if (p.id === model.provider_id && (entry.upstream_name || model.upstream_name) === model.upstream_name) continue;
+    /* 同一条通道不参与切流：主通道失败时它大概率也失败，而且容易配成自环 */
+    if (p.id === model.provider_id) continue;
     chain.push({
       provider_id: p.id,
       provider_name: p.name,

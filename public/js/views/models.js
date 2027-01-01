@@ -476,12 +476,20 @@ function bulkPrice(providers, models, selected, ctx) {
 }
 
 function editModel(m, ctx, draw, allModels = []) {
-  /* 备用通道候选 = 同类型的其他模型（也就是同类型模型挂在别的通道上的那份） */
-  const candidates = allModels.filter((x) => x.id !== m.id && x.kind === m.kind);
-  const saved = new Set((m.backups || []).map((b) => `${b.provider_id}|${b.upstream_name || m.upstream_name}`));
+  /* 备用通道候选：同类型、但必须挂在别的通道上——同一通道的模型等于自己转自己，直接排除 */
+  const candidates = allModels.filter((x) => x.id !== m.id && x.kind === m.kind && String(x.provider_id) !== String(m.provider_id));
+  const byKey = new Map(candidates.map((c) => [`${c.provider_id}|${c.upstream_name}`, c]));
+  /* 已存的备用按原顺序带进来；指向同通道或已不存在的旧配置自动丢掉，避免继续自环 */
+  let picked = (m.backups || [])
+    .map((b) => ({ provider_id: b.provider_id, upstream_name: b.upstream_name }))
+    .filter((b) => byKey.has(`${b.provider_id}|${b.upstream_name}`));
+
+  const sameChannel = allModels.filter((x) => x.id !== m.id && x.kind === m.kind && String(x.provider_id) === String(m.provider_id));
+
   modal({
     title: '编辑模型',
     sub: `${m.provider_name} · 上游名 ${m.upstream_name}`,
+    wide: true,
     body: `
       <div class="form-grid">
         <div class="field full">
@@ -501,47 +509,148 @@ function editModel(m, ctx, draw, allModels = []) {
           <div class="hint">决定 <span class="code">/v1/models</span> 里报的类型，也决定该走哪个接口。</div>
         </div>
         <div class="field">
-          <label>输入单价（元 / 百万 token）</label>
-          <input class="input tnum" name="input_price" type="number" step="0.01" min="0" value="${m.input_price || 0}" />
-        </div>
-        <div class="field">
-          <label>输出单价（元 / 百万 token）</label>
-          <input class="input tnum" name="output_price" type="number" step="0.01" min="0" value="${m.output_price || 0}" />
+          <label>单价（元 / 百万 token）</label>
+          <div class="price-pair">
+            <span class="small muted">入</span>
+            <input class="input tnum" name="input_price" type="number" step="0.01" min="0" value="${m.input_price || 0}" />
+            <span class="small muted">出</span>
+            <input class="input tnum" name="output_price" type="number" step="0.01" min="0" value="${m.output_price || 0}" />
+          </div>
+          <div class="hint">左输入、右输出，只用于估算成本。</div>
         </div>
         <div class="field full">
-          <label>备用通道（主通道 429 / 5xx / 超时 时按勾选顺序自动切换）</label>
-          <div class="hint" style="margin-bottom:6px">候选是类型相同的其他模型；一个都不勾就是不启用故障转移。</div>
+          <label>备用通道（主通道 429 / 5xx / 超时 时按左侧序号依次切换）</label>
+          <div class="hint" style="margin-bottom:8px">
+            候选只列<b>其他通道</b>上同类型的模型；同一通道的不能当备用（等于自己转自己）。
+          </div>
+          <div class="backup-picked" data-picked></div>
           ${
             candidates.length
-              ? `<div class="pick-list" style="max-height:220px">
-                  ${candidates
-                    .map((c) => {
-                      const key = `${c.provider_id}|${c.upstream_name}`;
-                      return `<label class="pick-row ${c.enabled ? '' : 'off'}" title="${esc(c.provider_name)}">
-                        <input type="checkbox" data-backup="${esc(key)}" ${saved.has(key) ? 'checked' : ''} />
-                        <span class="name mono">${esc(c.upstream_name)}</span>
-                        <span class="spacer"></span>
-                        <span class="tag">${esc(c.provider_name)}</span>
-                        ${c.enabled ? '' : '<span class="tag">已停用</span>'}
-                      </label>`;
-                    })
-                    .join('')}
-                </div>`
-              : '<div class="settings-note">模型库里还没有同类型的其他模型，先在别的通道导入一个同类型模型，才能挂备用。</div>'
+              ? `<div class="pick-box" style="margin-top:8px">
+                  <div class="pick-tools">
+                    <span class="ico">${icon('search')}</span>
+                    <input class="input" data-cand-search placeholder="搜上游模型名 / 通道" />
+                    <span class="pick-count" data-cand-count></span>
+                  </div>
+                  <div class="pick-list" data-cand style="max-height:200px">
+                    ${candidates
+                      .map(
+                        (c) => `<label class="pick-row ${c.enabled ? '' : 'off'}" data-key="${esc(`${c.provider_id}|${c.upstream_name}`)}"
+                          data-kw="${esc(`${c.upstream_name} ${c.provider_name}`.toLowerCase())}">
+                          <input type="checkbox" data-backup="${esc(`${c.provider_id}|${c.upstream_name}`)}" />
+                          <span class="name mono">${esc(c.upstream_name)}</span>
+                          ${c.enabled ? '' : '<span class="tag">已停用</span>'}
+                          <span class="spacer"></span>
+                          <span class="tag">${esc(c.provider_name)}</span>
+                        </label>`,
+                      )
+                      .join('')}
+                    <div class="pick-empty" data-cand-empty hidden>没有匹配的通道模型。</div>
+                  </div>
+                </div>
+                ${
+                  sameChannel.length
+                    ? `<div class="hint">同通道的 ${sameChannel.length} 个同名模型没有列出来：它们和主通道打的是同一个上游，挂了也不会换走。</div>`
+                    : ''
+                }`
+              : '<div class="settings-note">别的通道上还没有同类型的模型。要让这个模型能切流，先在另一条通道导入一个同类型模型。</div>'
           }
         </div>
       </div>
       <div class="hint">单价只用于估算成本展示，网关不会改动上游计费；成本会按每次请求的 token 实时记到「请求日志」里。</div>`,
     foot: `<span class="left"></span><button class="btn" data-close>取消</button><button class="btn primary" data-save>保存</button>`,
     onMount(panel, close) {
+      const pickedHost = panel.querySelector('[data-picked]');
+      const searchEl = panel.querySelector('[data-cand-search]');
+      const countEl = panel.querySelector('[data-cand-count]');
+      const emptyEl = panel.querySelector('[data-cand-empty]');
+
+      const keyOf = (p) => `${p.provider_id}|${p.upstream_name}`;
+      const metaOf = (p) => byKey.get(keyOf(p)) || {};
+
+      const paintPicked = () => {
+        if (!picked.length) {
+          pickedHost.innerHTML =
+            '<div class="backup-empty">还没有配备用通道；主通道失败时调用方会直接拿到失败，不会自动重试。</div>';
+        } else {
+          pickedHost.innerHTML = `<div class="backup-list">${picked
+            .map((p, i) => {
+              const c = metaOf(p);
+              return `<div class="backup-row">
+                <span class="backup-idx">${i + 1}</span>
+                <span class="name mono">${esc(p.upstream_name)}</span>
+                <span class="tag">${esc(c.provider_name || '通道已删除')}</span>
+                ${c.enabled ? '' : '<span class="tag">已停用 · 保存时跳过</span>'}
+                <span class="spacer"></span>
+                <button class="icon-btn" type="button" data-move="up" data-i="${i}" title="上移" ${i === 0 ? 'disabled' : ''}>↑</button>
+                <button class="icon-btn" type="button" data-move="down" data-i="${i}" title="下移" ${
+                  i === picked.length - 1 ? 'disabled' : ''
+                }>↓</button>
+                <button class="icon-btn danger" type="button" data-remove="${i}" title="移除">${icon('trash')}</button>
+              </div>`;
+            })
+            .join('')}</div>`;
+        }
+        /* 勾选态跟着 picked 走：顺序变了但勾选不变 */
+        panel.querySelectorAll('[data-backup]').forEach((cb) => {
+          cb.checked = picked.some((p) => keyOf(p) === cb.dataset.backup);
+        });
+      };
+
+      const paintCount = () => {
+        const kw = searchEl.value.trim().toLowerCase();
+        let shown = 0;
+        panel.querySelectorAll('[data-cand] .pick-row').forEach((row) => {
+          const hit = !kw || row.dataset.kw.includes(kw);
+          row.hidden = !hit;
+          if (hit) shown += 1;
+        });
+        if (emptyEl) emptyEl.hidden = shown > 0;
+        if (countEl) countEl.textContent = `${shown} 个可选`;
+      };
+
+      const addToPicked = (cb) => {
+        const key = cb.dataset.backup;
+        if (cb.checked) {
+          if (!picked.some((p) => keyOf(p) === key)) {
+            const [provider_id, upstream_name] = key.split('|');
+            picked.push({ provider_id, upstream_name });
+          }
+        } else {
+          picked = picked.filter((p) => keyOf(p) !== key);
+        }
+        paintPicked();
+      };
+
+      panel.querySelectorAll('[data-backup]').forEach((cb) => cb.addEventListener('change', () => addToPicked(cb)));
+      searchEl?.addEventListener('input', paintCount);
+      pickedHost.addEventListener('click', (e) => {
+        const move = e.target.closest('[data-move]');
+        const remove = e.target.closest('[data-remove]');
+        if (move) {
+          const i = Number(move.dataset.i);
+          const j = move.dataset.move === 'up' ? i - 1 : i + 1;
+          if (j >= 0 && j < picked.length) {
+            [picked[i], picked[j]] = [picked[j], picked[i]];
+            paintPicked();
+          }
+        }
+        if (remove) {
+          picked.splice(Number(remove.dataset.remove), 1);
+          paintPicked();
+        }
+      });
+
+      paintPicked();
+      paintCount();
+
       panel.querySelector('[data-save]').addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
+        /* 已停用的候选不写进故障转移，免得切流落到调不通的模型上 */
+        const usable = picked.filter((p) => metaOf(p).enabled);
+        const skipped = picked.length - usable.length;
         try {
-          const failover = [...panel.querySelectorAll('[data-backup]:checked')].map((cb) => {
-            const [provider_id, upstream_name] = cb.dataset.backup.split('|');
-            return { provider_id, upstream_name };
-          });
           await api(`/admin/api/models/${m.id}`, {
             method: 'PATCH',
             body: {
@@ -550,11 +659,15 @@ function editModel(m, ctx, draw, allModels = []) {
               kind: panel.querySelector('[name=kind]').value,
               input_price: Number(panel.querySelector('[name=input_price]').value) || 0,
               output_price: Number(panel.querySelector('[name=output_price]').value) || 0,
-              failover,
+              failover: usable.map((p) => ({ provider_id: p.provider_id, upstream_name: p.upstream_name })),
             },
           });
           close();
-          toast('模型已更新');
+          toast(
+            skipped
+              ? `模型已更新；${skipped} 条已停用的备用通道被跳过（先在模型库启用它们才会生效）`
+              : `模型已更新${usable.length ? `；备用 ${usable.length} 条按顺序生效` : '；故障转移已关闭'}`,
+          );
           ctx.refresh();
         } catch (err) {
           toast(err.message, 'err');

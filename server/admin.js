@@ -501,9 +501,10 @@ export function registerAdmin(router) {
         const providerId = String(raw?.provider_id || '');
         if (!providerId) continue;
         const p = q.get('SELECT id, enabled FROM providers WHERE id = ?', providerId);
-        if (!p) continue;
+        if (!p || !p.enabled) continue;
+        /* 同一通道上的模型不能当自己的备用：主通道挂了它也一起挂，切过去等于原地转圈 */
+        if (providerId === row.provider_id) continue;
         const upstream = String(raw?.upstream_name || '').trim() || row.upstream_name;
-        if (providerId === row.provider_id && upstream === row.upstream_name) continue;
         if (cleaned.some((e) => e.provider_id === providerId && e.upstream_name === upstream)) continue;
         cleaned.push({ provider_id: providerId, upstream_name: upstream });
       }
