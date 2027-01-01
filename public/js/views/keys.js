@@ -69,6 +69,10 @@ function keyCard(k) {
   const used = Number(k.used_tokens) || 0;
   const quota = Number(k.quota_tokens) || 0;
   const pct = quota ? Math.min(100, (used / quota) * 100) : 0;
+  const amountQuota = Number(k.quota_amount) || 0;
+  const amountUsed = Number(k.used_amount) || 0;
+  const amountPct = amountQuota ? Math.min(100, (amountUsed / amountQuota) * 100) : 0;
+  const money = (v) => (Number(v) < 1 && Number(v) > 0 ? Number(v).toFixed(3) : Number(v).toFixed(2));
   const expired = k.expires_at && k.expires_at < Date.now();
   const disabled = !k.enabled;
   return `
@@ -94,6 +98,18 @@ function keyCard(k) {
         </div>
         <div class="meter"><span style="width:${quota ? pct : Math.min(100, used ? 8 : 0)}%;opacity:${quota ? 1 : 0.5}"></span></div>
       </div>
+      ${
+        amountQuota
+          ? `<div style="display:flex;flex-direction:column;gap:6px">
+              <div class="row small muted" style="gap:6px">
+                <span>金额</span>
+                <span class="spacer"></span>
+                <span class="tnum">¥${money(amountUsed)} / ¥${money(amountQuota)}</span>
+              </div>
+              <div class="meter"><span style="width:${amountPct}%"></span></div>
+            </div>`
+          : ''
+      }
       <div class="row small muted" style="gap:14px;flex-wrap:wrap">
         <span>频率 <b style="color:var(--text-2)">${k.rpm ? k.rpm + ' 次/分' : '不限'}</b></span>
         <span>模型 <b style="color:var(--text-2)">${k.allowed.length ? k.allowed.length + ' 个白名单' : '全部'}</b></span>
@@ -340,6 +356,11 @@ function openCreate(models, ctx) {
           <label>频率限制（次/分，0 = 不限）</label>
           <input class="input tnum" name="rpm" type="number" min="0" step="10" value="0" />
         </div>
+        <div class="field">
+          <label>金额限额（元，0 = 不限）</label>
+          <input class="input tnum" name="amount" type="number" min="0" step="1" value="0" />
+          <div class="hint">按模型单价换算成本累计；模型没填单价时金额不会涨，只用 token 额度。</div>
+        </div>
         <div class="field full">
           <label>过期时间（留空 = 永久）</label>
           <input class="input" name="expires" type="date" />
@@ -369,6 +390,7 @@ function openCreate(models, ctx) {
               name,
               quota_tokens: Number(panel.querySelector('[name=quota]').value) || 0,
               rpm: Number(panel.querySelector('[name=rpm]').value) || 0,
+              quota_amount: Number(panel.querySelector('[name=amount]')?.value) || 0,
               expires_at: expiresVal ? new Date(`${expiresVal}T23:59:59`).getTime() : null,
               allowed,
             },
@@ -427,6 +449,11 @@ function openEdit(k, models, ctx) {
           <label>频率限制（次/分）</label>
           <input class="input tnum" name="rpm" type="number" min="0" value="${k.rpm}" />
         </div>
+        <div class="field">
+          <label>金额限额（元，0 = 不限）</label>
+          <input class="input tnum" name="amount" type="number" min="0" step="1" value="${Number(k.quota_amount) || 0}" />
+          <div class="hint">已用 ¥${(Number(k.used_amount) || 0).toFixed(3)}，改小不会追溯，只会让下一次调用直接 429。</div>
+        </div>
         <div class="field full">
           <label>可用模型</label>
           <div class="hint" style="margin-bottom:6px">不勾选 = 可以使用全部已暴露模型；标「已停用」的模型在模型库里是关掉的，勾了对外也调不通。</div>
@@ -446,6 +473,7 @@ function openEdit(k, models, ctx) {
               name: panel.querySelector('[name=name]').value.trim(),
               quota_tokens: Number(panel.querySelector('[name=quota]').value) || 0,
               rpm: Number(panel.querySelector('[name=rpm]').value) || 0,
+              quota_amount: Number(panel.querySelector('[name=amount]')?.value) || 0,
               allowed: [...panel.querySelectorAll('[data-model]:checked')].map((cb) => cb.dataset.model),
             },
           });

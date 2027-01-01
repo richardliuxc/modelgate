@@ -86,11 +86,37 @@ CREATE TABLE IF NOT EXISTS logs (
 
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
+
+/* 图像 / 视频这类异步任务的留档：提交、状态、产物地址都在这里，任务页直接看 */
+CREATE TABLE IF NOT EXISTS media_tasks (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts            INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  kind          TEXT NOT NULL DEFAULT 'video',   -- image | video
+  model         TEXT NOT NULL DEFAULT '',
+  upstream_name TEXT NOT NULL DEFAULT '',
+  provider_id   TEXT NOT NULL DEFAULT '',
+  provider_name TEXT NOT NULL DEFAULT '',
+  key_name      TEXT NOT NULL DEFAULT '',
+  source        TEXT NOT NULL DEFAULT 'api',     -- api | playground
+  status        TEXT NOT NULL DEFAULT 'queued',  -- queued | running | success | failed
+  status_text   TEXT NOT NULL DEFAULT '',
+  upstream_id   TEXT NOT NULL DEFAULT '',
+  poll_suffix   TEXT NOT NULL DEFAULT '',
+  latency_ms    INTEGER NOT NULL DEFAULT 0,
+  media_url     TEXT NOT NULL DEFAULT '',
+  stored_url    TEXT NOT NULL DEFAULT '',
+  prompt        TEXT NOT NULL DEFAULT '',
+  error         TEXT NOT NULL DEFAULT '',
+  meta          TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_ts ON media_tasks(ts DESC);
 `);
 
 /* ---------- 版本化迁移：新用户建库即最新，老用户按 version 逐步升级 ---------- */
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 function tableColumns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -163,6 +189,15 @@ function migrate() {
   if (current < 6) {
     addColumnIfMissing('providers', 'allow_metadata', 'INTEGER NOT NULL DEFAULT 0');
     db.exec('PRAGMA user_version = 6');
+  }
+
+  /* v7：0.2.0 —— 模型挂备用通道、每次请求落成本、密钥可按金额限额、异步任务留档 */
+  if (current < 7) {
+    addColumnIfMissing('models', 'failover', "TEXT NOT NULL DEFAULT '[]'");
+    addColumnIfMissing('logs', 'cost', 'REAL NOT NULL DEFAULT 0');
+    addColumnIfMissing('api_keys', 'quota_amount', 'REAL NOT NULL DEFAULT 0');
+    addColumnIfMissing('api_keys', 'used_amount', 'REAL NOT NULL DEFAULT 0');
+    db.exec('PRAGMA user_version = 7');
   }
 }
 

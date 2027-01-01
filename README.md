@@ -7,6 +7,10 @@
 - **自己的 Key**：签发 `sk-gw-…` 对外，可设 RPM、Token 额度、模型白名单、有效期，随时停用。
 - **流式转发**：`/v1/chat/completions` 支持 SSE 直通，边生成边返回；图像、视频、语音、嵌入等接口一起透传。
 - **看得见的花费**：每次请求的 token、耗时、状态都进 SQLite；上游余额支持一键查询（DeepSeek / Kimi / 硅基流动 / OpenRouter）或手动记录。
+- **主备通道自动切**：同一个模型名可以挂一条主通道和若干备用通道，主通道遇到 429 / 5xx / 超时就自动换下一条，调用方不需要重试。
+- **内置调试台**：控制台里直接测流式对话、出图和视频异步任务，不用切终端或 Postman。
+- **任务与产物留档**：图像 / 视频任务的状态、上游任务 id、产物地址都留档，配了对象存储可一键转存。
+- **按金额限额**：按模型单价把每次请求换算成成本，对外 Key 除了 token 额度还能设一个金额上限。
 - **数据可带走**：控制台一键导出 `.zip`（数据库 + 主密钥），换机器、重装都能原地恢复。
 - **三种跑法**：macOS 桌面 App（菜单栏常驻）、Linux/Docker 服务器部署、源码直跑。
 
@@ -50,6 +54,14 @@
 | 设置（对象存储） | 备份与恢复（含日志保留） |
 | --- | --- |
 | ![设置](docs/screenshots/settings.png) | ![备份](docs/screenshots/backup.png) |
+
+| 调试台 · 对话（流式） | 调试台 · 文生图 |
+| --- | --- |
+| ![调试台对话](docs/screenshots/playground-chat.png) | ![调试台文生图](docs/screenshots/playground-image.png) |
+
+| 任务记录（状态与产物） | 模型备用通道 |
+| --- | --- |
+| ![任务记录](docs/screenshots/tasks.png) | ![备用通道](docs/screenshots/models-failover.png) |
 
 ---
 

@@ -141,6 +141,7 @@ export default async function render(el, ctx) {
         <td>
           <div style="font-size:12.5px">${esc(m.provider_name)}</div>
           ${m.provider_enabled ? '' : '<div class="cell-sub" style="color:var(--danger)">通道已停用</div>'}
+          ${m.backups?.length ? `<div class="cell-sub" title="主通道失败时按顺序切换">备用 ${m.backups.length} 条</div>` : ''}
         </td>
         <td class="mono small muted">${esc(m.upstream_name)}</td>
         <td class="num small muted">${m.input_price ? '¥' + m.input_price : '—'}</td>
@@ -192,7 +193,9 @@ export default async function render(el, ctx) {
       btn.addEventListener('click', () => copyText(btn.dataset.copy, '模型名已复制'));
     });
     host.querySelectorAll('[data-edit]').forEach((btn) => {
-      btn.addEventListener('click', () => editModel(models.find((m) => String(m.id) === btn.dataset.edit), ctx, draw));
+      btn.addEventListener('click', () =>
+        editModel(models.find((m) => String(m.id) === btn.dataset.edit), ctx, draw, models),
+      );
     });
     host.querySelectorAll('[data-del]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -461,7 +464,10 @@ function bulkPrice(providers, models, selected, ctx) {
   });
 }
 
-function editModel(m, ctx, draw) {
+function editModel(m, ctx, draw, allModels = []) {
+  /* 备用通道候选 = 同类型的其他模型（也就是同类型模型挂在别的通道上的那份） */
+  const candidates = allModels.filter((x) => x.id !== m.id && x.kind === m.kind);
+  const saved = new Set((m.backups || []).map((b) => `${b.provider_id}|${b.upstream_name || m.upstream_name}`));
   modal({
     title: '编辑模型',
     sub: `${m.provider_name} · 上游名 ${m.upstream_name}`,
@@ -491,14 +497,40 @@ function editModel(m, ctx, draw) {
           <label>输出单价（元 / 百万 token）</label>
           <input class="input tnum" name="output_price" type="number" step="0.01" min="0" value="${m.output_price || 0}" />
         </div>
+        <div class="field full">
+          <label>备用通道（主通道 429 / 5xx / 超时 时按勾选顺序自动切换）</label>
+          <div class="hint" style="margin-bottom:6px">候选是类型相同的其他模型；一个都不勾就是不启用故障转移。</div>
+          ${
+            candidates.length
+              ? `<div class="pick-list" style="max-height:220px">
+                  ${candidates
+                    .map((c) => {
+                      const key = `${c.provider_id}|${c.upstream_name}`;
+                      return `<label class="pick-row ${c.enabled ? '' : 'off'}" title="${esc(c.provider_name)}">
+                        <input type="checkbox" data-backup="${esc(key)}" ${saved.has(key) ? 'checked' : ''} />
+                        <span class="name mono">${esc(c.upstream_name)}</span>
+                        <span class="spacer"></span>
+                        <span class="tag">${esc(c.provider_name)}</span>
+                        ${c.enabled ? '' : '<span class="tag">已停用</span>'}
+                      </label>`;
+                    })
+                    .join('')}
+                </div>`
+              : '<div class="settings-note">模型库里还没有同类型的其他模型，先在别的通道导入一个同类型模型，才能挂备用。</div>'
+          }
+        </div>
       </div>
-      <div class="hint">单价只用于估算成本展示，网关不会改动上游计费。</div>`,
+      <div class="hint">单价只用于估算成本展示，网关不会改动上游计费；成本会按每次请求的 token 实时记到「请求日志」里。</div>`,
     foot: `<span class="left"></span><button class="btn" data-close>取消</button><button class="btn primary" data-save>保存</button>`,
     onMount(panel, close) {
       panel.querySelector('[data-save]').addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
         try {
+          const failover = [...panel.querySelectorAll('[data-backup]:checked')].map((cb) => {
+            const [provider_id, upstream_name] = cb.dataset.backup.split('|');
+            return { provider_id, upstream_name };
+          });
           await api(`/admin/api/models/${m.id}`, {
             method: 'PATCH',
             body: {
@@ -507,6 +539,7 @@ function editModel(m, ctx, draw) {
               kind: panel.querySelector('[name=kind]').value,
               input_price: Number(panel.querySelector('[name=input_price]').value) || 0,
               output_price: Number(panel.querySelector('[name=output_price]').value) || 0,
+              failover,
             },
           });
           close();

@@ -5,6 +5,7 @@ import { decrypt, hashApiKey } from './crypto.js';
 import { readBody, sendJson, fail, clientIp } from './http.js';
 import { resolveUrl } from './admin.js';
 import { transferUrl } from './oss.js';
+import { costOf, createTask, pickMediaUrl } from './media.js';
 import { getCachedKey, putCachedKey } from './key-cache.js';
 
 /* 请求体上限按端点分档：护栏是「一个进程别被单个大请求顶爆内存」，
@@ -84,6 +85,9 @@ function authenticate(req) {
   if (row.quota_tokens && row.used_tokens >= row.quota_tokens) {
     return { error: { status: 429, message: 'API Key 额度已用完', code: 'quota_exceeded' } };
   }
+  if (Number(row.quota_amount) > 0 && Number(row.used_amount || 0) >= Number(row.quota_amount)) {
+    return { error: { status: 429, message: 'API Key 金额额度已用完', code: 'quota_amount_exceeded' } };
+  }
   const limited = hitRpm(row.id, row.rpm);
   if (!limited.ok) {
     return { error: { status: 429, message: `请求过快，${limited.retryAfter} 秒后重试`, code: 'rate_limited' } };
@@ -119,6 +123,60 @@ function findModel(name) {
   );
 }
 
+/* ---------- 备用通道 ---------- */
+
+/* 主通道后面挂的备用链：数组顺序就是切换顺序，通道停用/删掉的会在这里被跳过 */
+export function parseFailover(text) {
+  try {
+    const list = JSON.parse(text || '[]');
+    return Array.isArray(list) ? list.filter((e) => e && e.provider_id) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function candidatesFor(model) {
+  const chain = [
+    {
+      provider_id: model.provider_id,
+      provider_name: model.provider_name,
+      base_url: model.base_url,
+      api_key_enc: model.api_key_enc,
+      auth_style: model.auth_style,
+      auth_header: model.auth_header,
+      extra_headers: model.extra_headers,
+      timeout_ms: model.timeout_ms,
+      provider_enabled: model.provider_enabled,
+      allow_metadata: model.allow_metadata,
+      upstream_name: model.upstream_name,
+      role: 'primary',
+    },
+  ];
+  for (const entry of parseFailover(model.failover)) {
+    const p = q.get('SELECT * FROM providers WHERE id = ?', entry.provider_id);
+    if (!p || !p.enabled) continue;
+    if (p.id === model.provider_id && (entry.upstream_name || model.upstream_name) === model.upstream_name) continue;
+    chain.push({
+      provider_id: p.id,
+      provider_name: p.name,
+      base_url: p.base_url,
+      api_key_enc: p.api_key_enc,
+      auth_style: p.auth_style,
+      auth_header: p.auth_header,
+      extra_headers: p.extra_headers,
+      timeout_ms: p.timeout_ms,
+      provider_enabled: p.enabled,
+      allow_metadata: p.allow_metadata,
+      upstream_name: entry.upstream_name || model.upstream_name,
+      role: 'backup',
+    });
+  }
+  return chain;
+}
+
+/* 这些状态说明「这台上游现在指望不上」，而不是「请求本身写错了」：值得换备用再试一次 */
+const FAILOVER_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 529]);
+
 function gatewayError(res, status, message, code, type = 'gateway_error') {
   sendJson(res, status, { error: { message, type, code } });
 }
@@ -149,8 +207,8 @@ function writeLog(entry) {
   try {
     q.run(
       `INSERT INTO logs (ts, key_id, key_name, provider_id, provider_name, model, kind, status, latency_ms,
-                         prompt_tokens, completion_tokens, total_tokens, ip, error, detail, usage_estimated)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                         prompt_tokens, completion_tokens, total_tokens, ip, error, detail, usage_estimated, cost)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       Date.now(),
       entry.key_id || null,
       entry.key_name || null,
@@ -167,9 +225,51 @@ function writeLog(entry) {
       entry.error || null,
       entry.detail ? String(entry.detail).slice(0, 2000) : null,
       entry.usage_estimated ? 1 : 0,
+      Number(entry.cost) || 0,
     );
   } catch (err) {
     console.error('[log] 写入失败', err?.message);
+  }
+}
+
+/* 图像 / 视频响应留档：有产物就直接成功，给了任务 id 就记成待查询 */
+function mediaKindOf(model, suffix) {
+  if (model.kind === 'image' || /^images?\b/.test(suffix)) return 'image';
+  if (model.kind === 'video' || /^(videos?|contents)\b/.test(suffix)) return 'video';
+  return '';
+}
+
+function recordMediaTask({ model, provider, suffix, json, prompt, keyName, started, source = 'api' }) {
+  try {
+    const kind = mediaKindOf(model, suffix);
+    if (!kind) return;
+    const mediaUrl = pickMediaUrl(json);
+    const upstreamId = json?.id || json?.task_id || json?.data?.id || json?.task?.id || '';
+    const base = {
+      kind,
+      model: model.alias,
+      upstream_name: provider.upstream_name,
+      provider_id: provider.provider_id,
+      provider_name: provider.provider_name,
+      key_name: keyName,
+      source,
+      latency_ms: Date.now() - started,
+      prompt,
+      meta: { suffix },
+    };
+    if (mediaUrl) {
+      createTask({ ...base, status: 'success', status_text: String(json?.status || ''), media_url: mediaUrl });
+    } else if (upstreamId) {
+      createTask({
+        ...base,
+        status: 'queued',
+        status_text: String(json?.status || ''),
+        upstream_id: String(upstreamId),
+        poll_suffix: `${suffix}/${upstreamId}`,
+      });
+    }
+  } catch (err) {
+    console.error('[task] 留档失败', err?.message);
   }
 }
 
@@ -188,26 +288,32 @@ export function sanitizeUrl(raw) {
   }
 }
 
-/* 额度扣减：条件 UPDATE 保证「检查 + 累加」是一条原子语句，并发不会一起越过额度线 */
-function addUsage(key, total) {
-  if (!key || !total) return;
+/* 额度扣减：条件 UPDATE 保证「检查 + 累加」是一条原子语句，并发不会一起越过额度线；
+   token 与金额两条额度线同时记，任一条越线就不落账并把缓存打到上限 */
+function addUsage(key, total, cost = 0) {
+  const amount = Number(cost) || 0;
+  if (!key || (!total && !amount)) return;
   try {
     const res = q.run(
-      `UPDATE api_keys SET used_tokens = used_tokens + ?, last_used_at = ?
-        WHERE id = ? AND (quota_tokens = 0 OR used_tokens + ? <= quota_tokens)`,
+      `UPDATE api_keys SET used_tokens = used_tokens + ?, used_amount = used_amount + ?, last_used_at = ?
+        WHERE id = ?
+          AND (quota_tokens = 0 OR used_tokens + ? <= quota_tokens)
+          AND (quota_amount = 0 OR used_amount + ? <= quota_amount)`,
       total,
+      amount,
       Date.now(),
       key.id,
       total,
+      amount,
     );
     const cached = key.__hash ? getCachedKey(key.__hash) : null;
     if (cached) {
-      if (res.changes === 0 && Number(cached.quota_tokens) > 0) {
-        /* 这一笔已经超出额度、没记进去：把缓存打到额度上限，下一次直接 429，
-           而不是让调用方一直「成功」而账上永远不涨 */
-        cached.used_tokens = Number(cached.quota_tokens);
+      if (res.changes === 0) {
+        if (Number(cached.quota_tokens) > 0) cached.used_tokens = Number(cached.quota_tokens);
+        if (Number(cached.quota_amount) > 0) cached.used_amount = Number(cached.quota_amount);
       } else {
         cached.used_tokens = Number(cached.used_tokens || 0) + total;
+        cached.used_amount = Number(cached.used_amount || 0) + amount;
       }
     }
   } catch (err) {
@@ -307,61 +413,95 @@ export function registerGateway(router) {
       if (payload.model !== model.upstream_name) payload.model = model.upstream_name;
     }
 
-    const provider = model
-      ? {
-          ...model,
-          id: model.provider_id,
-        }
-      : null;
-
-    if (!provider) {
+    if (!model) {
       return gatewayError(res, 400, '该接口需要在请求体里带 model 字段，或先在该网关登记模型', 'model_required', 'invalid_request_error');
     }
 
     const query = new URL(req.url, 'http://localhost').search;
-    const url = resolveUrl(provider.base_url, suffix) + query;
-    const blocked = blockedHostReason(url);
-    if (blocked && !provider.allow_metadata) {
-      return gatewayError(
-        res,
-        403,
-        `已拦截指向 ${blocked} 的上游请求；确实要访问可在通道设置里显式放行`,
-        'upstream_blocked',
-        'invalid_request_error',
-      );
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), provider.timeout_ms || 120000);
     const wantStream = Boolean(payload.stream);
+    const chain = candidatesFor(model);
 
-    let upstream;
-    try {
-      upstream = await fetch(url, {
-        method: req.method,
-        headers: upstreamHeaders(provider, { Accept: req.headers.accept || 'application/json' }),
-        body: raw.length ? raw : undefined,
-        signal: controller.signal,
-      });
-    } catch (err) {
-      clearTimeout(timer);
-      const aborted = err?.name === 'AbortError' || err?.name === 'TimeoutError';
-      const message = aborted ? `上游超时（${Math.round((provider.timeout_ms || 120000) / 1000)}s）` : `连不上上游：${err?.message || err}`;
+    /* 主通道失败就顺着备用链往下试：只在「还没往外写任何字节」时切换，
+       客户端已收到的内容不会被打断，也不会收到两份回答 */
+    let provider = null;
+    let upstream = null;
+    let url = '';
+    let lastError = null;
+    const attempts = [];
+
+    for (let i = 0; i < chain.length; i += 1) {
+      const cand = chain[i];
+      const target = resolveUrl(cand.base_url, suffix) + query;
+      const blocked = blockedHostReason(target);
+      if (blocked && !cand.allow_metadata) {
+        lastError = { status: 403, code: 'upstream_blocked', message: `已拦截指向 ${blocked} 的上游请求；确实要访问可在通道设置里显式放行` };
+        attempts.push({ provider: cand.provider_name, error: `拦截：${blocked}` });
+        continue;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), cand.timeout_ms || 120000);
+      const bodyBuf = Buffer.from(JSON.stringify({ ...payload, model: cand.upstream_name }));
+      try {
+        const resp = await fetch(target, {
+          method: req.method,
+          headers: upstreamHeaders(cand, { Accept: req.headers.accept || 'application/json' }),
+          body: bodyBuf,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        /* 上游「现在不行」而不是「这次请求写错了」：换下一条再试 */
+        if (!resp.ok && FAILOVER_STATUS.has(resp.status) && i < chain.length - 1) {
+          const text = await resp.text().catch(() => '');
+          attempts.push({ provider: cand.provider_name, status: resp.status, error: text.slice(0, 160) });
+          lastError = {
+            status: resp.status,
+            code: resp.status === 429 ? 'upstream_rate_limited' : 'upstream_unavailable',
+            message: `上游 ${cand.provider_name} 返回 ${resp.status}${text ? `：${text.slice(0, 200)}` : ''}`,
+            text,
+            contentType: resp.headers.get('content-type') || 'application/json',
+          };
+          continue;
+        }
+        provider = cand;
+        upstream = resp;
+        url = target;
+        break;
+      } catch (err) {
+        clearTimeout(timer);
+        const aborted = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+        const message = aborted
+          ? `上游 ${cand.provider_name} 超时（${Math.round((cand.timeout_ms || 120000) / 1000)}s）`
+          : `连不上上游 ${cand.provider_name}：${err?.message || err}`;
+        attempts.push({ provider: cand.provider_name, error: message });
+        lastError = { status: 502, code: aborted ? 'upstream_timeout' : 'upstream_unreachable', message, unreachable: true };
+      }
+    }
+
+    const attemptNote = attempts.length ? `尝试：${attempts.map((a) => (a.status ? `${a.provider} ${a.status}` : a.provider)).join(' → ')}` : '';
+
+    if (!upstream) {
+      const status = lastError?.status || 502;
       writeLog({
         key_id: auth.key.id,
         key_name: auth.key.name,
-        provider_id: provider.id,
-        provider_name: provider.provider_name,
+        provider_id: model.provider_id,
+        provider_name: attempts[0]?.provider || model.provider_name,
         model: model.alias,
         kind: model.kind,
-        status: 502,
+        status,
         latency_ms: Date.now() - started,
         ip: clientIp(req),
-        error: message,
-        detail: sanitizeUrl(url),
+        error: lastError?.message || '上游不可用',
+        detail: attemptNote,
       });
-      return gatewayError(res, 502, message, aborted ? 'upstream_timeout' : 'upstream_unreachable');
+      return gatewayError(res, status, lastError?.message || '上游不可用', lastError?.code || 'upstream_unreachable');
     }
-    clearTimeout(timer);
+
+    /* 切过通道就在记账里留痕：日志里能看到「本来打谁、最后落在谁」 */
+    const switched = provider.provider_id !== model.provider_id;
+    const detailNote = [sanitizeUrl(url), switched ? `已切换到备用通道 ${provider.provider_name}` : '', attemptNote]
+      .filter(Boolean)
+      .join(' | ');
 
     const contentType = upstream.headers.get('content-type') || 'application/json';
 
@@ -371,7 +511,7 @@ export function registerGateway(router) {
       writeLog({
         key_id: auth.key.id,
         key_name: auth.key.name,
-        provider_id: provider.id,
+        provider_id: provider.provider_id,
         provider_name: provider.provider_name,
         model: model.alias,
         kind: model.kind,
@@ -379,7 +519,7 @@ export function registerGateway(router) {
         latency_ms: Date.now() - started,
         ip: clientIp(req),
         error: text.slice(0, 500),
-        detail: sanitizeUrl(url),
+        detail: detailNote,
       });
       res.writeHead(upstream.status, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
       return res.end(text);
@@ -416,13 +556,16 @@ export function registerGateway(router) {
           }
           text = JSON.stringify(json);
         }
+        /* 图像 / 视频：产物和异步任务都留一条档，任务页能直接看到图和片 */
+        recordMediaTask({ model, provider, suffix, json, prompt: payload.prompt, keyName: auth.key.name, started });
       } catch {
         /* 上游返回的不是 JSON，按原文透传 */
       }
+      const cost = costOf(model, usage.prompt, usage.completion);
       writeLog({
         key_id: auth.key.id,
         key_name: auth.key.name,
-        provider_id: provider.id,
+        provider_id: provider.provider_id,
         provider_name: provider.provider_name,
         model: model.alias,
         kind: model.kind,
@@ -433,9 +576,10 @@ export function registerGateway(router) {
         total_tokens: usage.total,
         ip: clientIp(req),
         usage_estimated: usage.estimated,
-        detail: sanitizeUrl(url),
+        cost,
+        detail: detailNote,
       });
-      addUsage(auth.key, usage.total || 1);
+      addUsage(auth.key, usage.total || 1, cost);
       res.writeHead(upstream.status, {
         'Content-Type': contentType,
         'Cache-Control': 'no-store',
@@ -474,10 +618,11 @@ export function registerGateway(router) {
       if (closed) return;
       const scanned = scanUsage(tail);
       const usage = scanned ? { ...scanned, estimated: false } : { prompt: 0, completion: 0, total: 0, estimated: true };
+      const cost = costOf(model, usage.prompt, usage.completion);
       writeLog({
         key_id: auth.key.id,
         key_name: auth.key.name,
-        provider_id: provider.id,
+        provider_id: provider.provider_id,
         provider_name: provider.provider_name,
         model: model.alias,
         kind: model.kind,
@@ -488,9 +633,10 @@ export function registerGateway(router) {
         total_tokens: usage.total,
         ip: clientIp(req),
         usage_estimated: usage.estimated,
-        detail: sanitizeUrl(url),
+        cost,
+        detail: detailNote,
       });
-      addUsage(auth.key, usage.total || 1);
+      addUsage(auth.key, usage.total || 1, cost);
       res.end();
     });
     body.on('error', (err) => {
@@ -508,7 +654,7 @@ export function registerGateway(router) {
         writeLog({
           key_id: auth.key.id,
           key_name: auth.key.name,
-          provider_id: provider.id,
+          provider_id: provider.provider_id,
           provider_name: provider.provider_name,
           model: model.alias,
           kind: model.kind,
@@ -517,7 +663,7 @@ export function registerGateway(router) {
           total_tokens: 0,
           ip: clientIp(req),
           error: '客户端提前断开',
-          detail: sanitizeUrl(url),
+          detail: detailNote,
         });
       }
     };

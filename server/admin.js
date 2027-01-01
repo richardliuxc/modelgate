@@ -10,7 +10,9 @@ import { autostartStatus, setAutostart } from './autostart.js';
 import { clearKeyCache } from './key-cache.js';
 import { VERSION } from './config.js';
 import { spawn } from 'node:child_process';
+import { Readable } from 'node:stream';
 import { suggestKind, suggestKinds, MODEL_KINDS } from './model-kind.js';
+import { createTask, getTask, refreshTask, storeTaskMedia, costOf, pickMediaUrl } from './media.js';
 
 const COOKIE = 'gw_session';
 
@@ -113,6 +115,16 @@ async function fetchRemoteModels(provider) {
 function truncate(text, n) {
   const s = String(text || '').replace(/\s+/g, ' ');
   return s.length > n ? s.slice(0, n) + '…' : s;
+}
+
+/* 调试台记账只留「打到哪个地址」，query 里的凭据一律不带 */
+function sanitizePath(raw) {
+  try {
+    const u = new URL(String(raw));
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(raw || '');
+  }
 }
 
 /* ---------- 路由 ---------- */
@@ -224,11 +236,13 @@ export function registerAdmin(router) {
       const count = q.get('SELECT COUNT(*) AS c FROM models WHERE provider_id = ?', p.id)?.c || 0;
       return publicProvider(p, count);
     });
-    /* 成本按「日志里的 token × 模型当前单价」现算，不落表：调价后历史会自动跟着变，
-       所以界面必须写明这是估算值。 */
+    /* 成本优先用落库的实时成本；老日志（0.2.0 之前）没有 cost，就按当前单价补算，
+       所以界面仍然写明这是估算值。 */
     const costRow = (from) =>
       q.get(
-        `SELECT SUM((l.prompt_tokens * COALESCE(m.input_price, 0) + l.completion_tokens * COALESCE(m.output_price, 0)) / 1000000.0) AS cost
+        `SELECT SUM(CASE WHEN l.cost > 0 THEN l.cost
+                         ELSE (l.prompt_tokens * COALESCE(m.input_price, 0) + l.completion_tokens * COALESCE(m.output_price, 0)) / 1000000.0
+                    END) AS cost
            FROM logs l
            LEFT JOIN models m ON m.id = (SELECT id FROM models WHERE alias = l.model OR upstream_name = l.model LIMIT 1)
           WHERE l.ts >= ?`,
@@ -409,7 +423,7 @@ export function registerAdmin(router) {
       `SELECT m.*, p.name AS provider_name, p.enabled AS provider_enabled, p.kind AS provider_kind
          FROM models m JOIN providers p ON p.id = m.provider_id
         ORDER BY m.created_at DESC, m.id DESC`,
-    );
+    ).map((m) => ({ ...m, backups: safeParse(m.failover, []) }));
     return ok(res, { models: rows });
   });
 
@@ -479,6 +493,22 @@ export function registerAdmin(router) {
     if (body.input_price !== undefined) assign('input_price', Number(body.input_price) || 0);
     if (body.output_price !== undefined) assign('output_price', Number(body.output_price) || 0);
     if (body.upstream_name !== undefined) assign('upstream_name', String(body.upstream_name).trim());
+    if (body.failover !== undefined) {
+      /* 备用链只留「真实存在、且不是主通道自己」的条目，顺序即切换顺序 */
+      const list = Array.isArray(body.failover) ? body.failover : [];
+      const cleaned = [];
+      for (const raw of list) {
+        const providerId = String(raw?.provider_id || '');
+        if (!providerId) continue;
+        const p = q.get('SELECT id, enabled FROM providers WHERE id = ?', providerId);
+        if (!p) continue;
+        const upstream = String(raw?.upstream_name || '').trim() || row.upstream_name;
+        if (providerId === row.provider_id && upstream === row.upstream_name) continue;
+        if (cleaned.some((e) => e.provider_id === providerId && e.upstream_name === upstream)) continue;
+        cleaned.push({ provider_id: providerId, upstream_name: upstream });
+      }
+      assign('failover', JSON.stringify(cleaned));
+    }
     if (!fields.length) return ok(res);
     q.run(`UPDATE models SET ${fields.join(', ')} WHERE id = ?`, ...values, req.params.id);
     return ok(res);
@@ -586,6 +616,7 @@ export function registerAdmin(router) {
       key_enc: undefined,
       allowed: safeParse(k.allowed, []),
       quota_left: k.quota_tokens ? Math.max(k.quota_tokens - k.used_tokens, 0) : null,
+      amount_left: Number(k.quota_amount) > 0 ? Math.max(Number(k.quota_amount) - Number(k.used_amount || 0), 0) : null,
     }));
     return ok(res, { keys: rows });
   });
@@ -598,8 +629,8 @@ export function registerAdmin(router) {
     const key = generateApiKey();
     const id = shortId('k_');
     q.run(
-      `INSERT INTO api_keys (id, name, key_enc, key_hash, masked, rpm, quota_tokens, expires_at, enabled, allowed, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      `INSERT INTO api_keys (id, name, key_enc, key_hash, masked, rpm, quota_tokens, quota_amount, expires_at, enabled, allowed, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       id,
       name,
       encrypt(key),
@@ -607,6 +638,7 @@ export function registerAdmin(router) {
       maskKey(key),
       Math.max(Number(body.rpm) || 0, 0),
       Math.max(Number(body.quota_tokens) || 0, 0),
+      Math.max(Number(body.quota_amount) || 0, 0),
       body.expires_at ? Number(body.expires_at) : null,
       JSON.stringify(Array.isArray(body.allowed) ? body.allowed : []),
       Date.now(),
@@ -634,9 +666,13 @@ export function registerAdmin(router) {
     }
     if (body.rpm !== undefined) assign('rpm', Math.max(Number(body.rpm) || 0, 0));
     if (body.quota_tokens !== undefined) assign('quota_tokens', Math.max(Number(body.quota_tokens) || 0, 0));
+    if (body.quota_amount !== undefined) assign('quota_amount', Math.max(Number(body.quota_amount) || 0, 0));
     if (body.expires_at !== undefined) assign('expires_at', body.expires_at ? Number(body.expires_at) : null);
     if (body.allowed !== undefined) assign('allowed', JSON.stringify(body.allowed || []));
-    if (body.reset_usage) assign('used_tokens', 0);
+    if (body.reset_usage) {
+      assign('used_tokens', 0);
+      assign('used_amount', 0);
+    }
     if (!fields.length) return ok(res);
     q.run(`UPDATE api_keys SET ${fields.join(', ')} WHERE id = ?`, ...values, req.params.id);
     clearKeyCache();
@@ -655,6 +691,357 @@ export function registerAdmin(router) {
     q.run('DELETE FROM api_keys WHERE id = ?', req.params.id);
     clearKeyCache();
     return ok(res);
+  });
+
+  /* ---------- 调试台：用管理会话直接打上游，用来验收通道与模型 ---------- */
+
+  const modelWithProvider = (alias) =>
+    q.get(
+      `SELECT m.*, p.name AS provider_name, p.base_url, p.api_key_enc, p.auth_style, p.auth_header,
+              p.extra_headers, p.timeout_ms, p.enabled AS provider_enabled, p.id AS provider_id
+         FROM models m JOIN providers p ON p.id = m.provider_id
+        WHERE (m.alias = ? OR m.upstream_name = ?)`,
+      String(alias || ''),
+      String(alias || ''),
+    ) || null;
+
+  function playgroundLog(entry) {
+    q.run(
+      `INSERT INTO logs (ts, key_id, key_name, provider_id, provider_name, model, kind, status, latency_ms,
+                         prompt_tokens, completion_tokens, total_tokens, ip, error, detail, usage_estimated, cost)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      Date.now(),
+      '调试台',
+      entry.provider_id || null,
+      entry.provider_name || null,
+      entry.model || null,
+      entry.kind || null,
+      entry.status || 0,
+      Math.round(entry.latency_ms || 0),
+      entry.prompt_tokens || 0,
+      entry.completion_tokens || 0,
+      entry.total_tokens || 0,
+      '调试台',
+      entry.error ? String(entry.error).slice(0, 500) : null,
+      entry.detail || null,
+      0,
+      Number(entry.cost) || 0,
+    );
+  }
+
+  const pickUsage = (json) => {
+    const usage = json?.usage || {};
+    const prompt = Number(usage.prompt_tokens || usage.input_tokens || 0);
+    const completion = Number(usage.completion_tokens || usage.output_tokens || 0);
+    const total = Number(usage.total_tokens || 0) || prompt + completion;
+    return { prompt, completion, total };
+  };
+
+  /* 对话：流式与非流式都走这里，把上游原样转给调试台 */
+  router.post('/admin/api/playground/chat', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req);
+    const model = modelWithProvider(body.alias);
+    if (!model) return fail(res, 400, '模型不存在');
+    if (!model.provider_enabled) return fail(res, 400, `通道「${model.provider_name}」已停用`);
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (!messages.length) return fail(res, 400, '至少给一条消息');
+    const stream = Boolean(body.stream);
+    const payload = { model: model.upstream_name, messages, stream };
+    if (body.temperature !== '' && body.temperature !== undefined && body.temperature !== null) {
+      payload.temperature = Number(body.temperature);
+    }
+    if (body.max_tokens) payload.max_tokens = Number(body.max_tokens);
+    const url = resolveUrl(model.base_url, 'chat/completions');
+    const started = Date.now();
+    let upstream;
+    try {
+      upstream = await fetch(url, {
+        method: 'POST',
+        headers: authHeaders(model),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(Math.min(model.timeout_ms || 120000, 180000)),
+      });
+    } catch (err) {
+      const message = `连不上上游：${err?.message || err}`;
+      playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'chat', status: 502, latency_ms: Date.now() - started, error: message, detail: sanitizePath(url) });
+      return fail(res, 502, message);
+    }
+    if (!upstream.ok) {
+      const text = await upstream.text().catch(() => '');
+      playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'chat', status: upstream.status, latency_ms: Date.now() - started, error: text, detail: sanitizePath(url) });
+      return fail(res, upstream.status, `上游返回 ${upstream.status}：${text.slice(0, 400)}`);
+    }
+    if (!stream) {
+      const text = await upstream.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        /* 原样返回 */
+      }
+      const usage = pickUsage(json);
+      playgroundLog({
+        provider_id: model.provider_id,
+        provider_name: model.provider_name,
+        model: model.alias,
+        kind: 'chat',
+        status: 200,
+        latency_ms: Date.now() - started,
+        prompt_tokens: usage.prompt,
+        completion_tokens: usage.completion,
+        total_tokens: usage.total,
+        cost: costOf(model, usage.prompt, usage.completion),
+        detail: sanitizePath(url),
+      });
+      return ok(res, { status: 200, json, text, usage, latency: Date.now() - started });
+    }
+
+    /* 流式：原样透传 SSE，尾部扫一次 usage 记成本 */
+    res.writeHead(200, {
+      'Content-Type': upstream.headers.get('content-type') || 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const streamIn = Readable.fromWeb(upstream.body);
+    const decoder = new TextDecoder();
+    let tail = '';
+    streamIn.on('data', (chunk) => {
+      tail = (tail + decoder.decode(chunk, { stream: true })).slice(-8192);
+      if (!res.write(chunk)) {
+        streamIn.pause();
+        res.once('drain', () => streamIn.resume());
+      }
+    });
+    streamIn.on('end', () => {
+      let usage = { prompt: 0, completion: 0, total: 0 };
+      const matches = [...tail.matchAll(/"usage"\s*:\s*\{[^}]*\}/g)];
+      if (matches.length) {
+        const rawUsage = matches[matches.length - 1][0];
+        const pick = (f) => Number((new RegExp(`"${f}"\\s*:\\s*(\\d+)`).exec(rawUsage) || [])[1] || 0);
+        usage = { prompt: pick('prompt_tokens'), completion: pick('completion_tokens'), total: 0 };
+        usage.total = pick('total_tokens') || usage.prompt + usage.completion;
+      }
+      playgroundLog({
+        provider_id: model.provider_id,
+        provider_name: model.provider_name,
+        model: model.alias,
+        kind: 'chat',
+        status: 200,
+        latency_ms: Date.now() - started,
+        prompt_tokens: usage.prompt,
+        completion_tokens: usage.completion,
+        total_tokens: usage.total,
+        cost: costOf(model, usage.prompt, usage.completion),
+        detail: sanitizePath(url),
+      });
+      res.end();
+    });
+    streamIn.on('error', () => res.end());
+    req.on('close', () => {
+      streamIn.removeAllListeners('data');
+      streamIn.destroy();
+    });
+  });
+
+  /* 文生图：出图直接把链接回给界面，顺手留一条任务档 */
+  router.post('/admin/api/playground/image', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req);
+    const model = modelWithProvider(body.alias);
+    if (!model) return fail(res, 400, '模型不存在');
+    if (!model.provider_enabled) return fail(res, 400, `通道「${model.provider_name}」已停用`);
+    const prompt = String(body.prompt || '').trim();
+    if (!prompt) return fail(res, 400, '请填写提示词');
+    const payload = { model: model.upstream_name, prompt, n: 1 };
+    if (body.size) payload.size = String(body.size);
+    const url = resolveUrl(model.base_url, 'images/generations');
+    const started = Date.now();
+    let upstream;
+    try {
+      upstream = await fetch(url, {
+        method: 'POST',
+        headers: authHeaders(model),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(Math.min(model.timeout_ms || 120000, 300000)),
+      });
+    } catch (err) {
+      playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'image', status: 502, latency_ms: Date.now() - started, error: String(err?.message || err), detail: sanitizePath(url) });
+      return fail(res, 502, `连不上上游：${err?.message || err}`);
+    }
+    const text = await upstream.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* 非 JSON */
+    }
+    if (!upstream.ok) {
+      playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'image', status: upstream.status, latency_ms: Date.now() - started, error: text, detail: sanitizePath(url) });
+      return fail(res, upstream.status, `上游返回 ${upstream.status}：${text.slice(0, 400)}`);
+    }
+    const mediaUrl = pickMediaUrl(json);
+    const urls = Array.isArray(json?.data)
+      ? json.data.map((d) => d?.url || d?.image_url?.url || d?.b64_json && '（base64 结果）').filter(Boolean)
+      : mediaUrl
+        ? [mediaUrl]
+        : [];
+    const taskId = createTask({
+      kind: 'image',
+      model: model.alias,
+      upstream_name: model.upstream_name,
+      provider_id: model.provider_id,
+      provider_name: model.provider_name,
+      key_name: '调试台',
+      source: 'playground',
+      status: mediaUrl ? 'success' : 'failed',
+      media_url: mediaUrl,
+      latency_ms: Date.now() - started,
+      prompt,
+      error: mediaUrl ? '' : '上游没有返回可用的图片地址',
+      meta: { suffix: 'images/generations' },
+    });
+    playgroundLog({
+      provider_id: model.provider_id,
+      provider_name: model.provider_name,
+      model: model.alias,
+      kind: 'image',
+      status: 200,
+      latency_ms: Date.now() - started,
+      detail: sanitizePath(url),
+    });
+    return ok(res, { urls, media_url: mediaUrl, task_id: taskId, raw: json, latency: Date.now() - started });
+  });
+
+  /* 文生视频：提交异步任务，任务 id 交给「任务记录」页去轮询 */
+  router.post('/admin/api/playground/video', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req);
+    const model = modelWithProvider(body.alias);
+    if (!model) return fail(res, 400, '模型不存在');
+    if (!model.provider_enabled) return fail(res, 400, `通道「${model.provider_name}」已停用`);
+    const prompt = String(body.prompt || '').trim();
+    if (!prompt) return fail(res, 400, '请填写提示词');
+    const suffix = String(body.endpoint || 'videos').replace(/^\/+/, '').replace(/^v1\//, '');
+    const payload = { model: model.upstream_name, prompt, ...(body.extra && typeof body.extra === 'object' ? body.extra : {}) };
+    const url = resolveUrl(model.base_url, suffix);
+    const started = Date.now();
+    let upstream;
+    try {
+      upstream = await fetch(url, {
+        method: 'POST',
+        headers: authHeaders(model),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(Math.min(model.timeout_ms || 120000, 300000)),
+      });
+    } catch (err) {
+      playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'video', status: 502, latency_ms: Date.now() - started, error: String(err?.message || err), detail: sanitizePath(url) });
+      return fail(res, 502, `连不上上游：${err?.message || err}`);
+    }
+    const text = await upstream.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* 非 JSON */
+    }
+    if (!upstream.ok) {
+      playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'video', status: upstream.status, latency_ms: Date.now() - started, error: text, detail: sanitizePath(url) });
+      return fail(res, upstream.status, `上游返回 ${upstream.status}：${text.slice(0, 400)}`);
+    }
+    const upstreamId = json?.id || json?.task_id || json?.data?.id || json?.task?.id || '';
+    const mediaUrl = pickMediaUrl(json);
+    const taskId = createTask({
+      kind: 'video',
+      model: model.alias,
+      upstream_name: model.upstream_name,
+      provider_id: model.provider_id,
+      provider_name: model.provider_name,
+      key_name: '调试台',
+      source: 'playground',
+      status: mediaUrl ? 'success' : upstreamId ? 'queued' : 'failed',
+      status_text: String(json?.status || ''),
+      upstream_id: upstreamId ? String(upstreamId) : '',
+      poll_suffix: upstreamId ? `${suffix}/${upstreamId}` : '',
+      media_url: mediaUrl,
+      latency_ms: Date.now() - started,
+      prompt,
+      error: mediaUrl || upstreamId ? '' : '上游没有返回任务 id 或产物地址',
+      meta: { suffix },
+    });
+    playgroundLog({
+      provider_id: model.provider_id,
+      provider_name: model.provider_name,
+      model: model.alias,
+      kind: 'video',
+      status: 200,
+      latency_ms: Date.now() - started,
+      detail: sanitizePath(url),
+    });
+    return ok(res, { task_id: taskId, upstream_id: upstreamId, media_url: mediaUrl, raw: json, latency: Date.now() - started });
+  });
+
+  /* ---------- 异步任务与媒体产物 ---------- */
+
+  router.get('/admin/api/tasks', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const url = new URL(req.url, 'http://localhost');
+    const limit = Math.min(Number(url.searchParams.get('limit')) || 50, 200);
+    const status = url.searchParams.get('status');
+    const kind = url.searchParams.get('kind');
+    const where = [];
+    const params = [];
+    if (status === 'pending') where.push("status IN ('queued','running')");
+    else if (status) {
+      where.push('status = ?');
+      params.push(status);
+    }
+    if (kind) {
+      where.push('kind = ?');
+      params.push(kind);
+    }
+    const rows = q.all(
+      `SELECT * FROM media_tasks ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ts DESC LIMIT ?`,
+      ...params,
+      limit,
+    );
+    const counts = q.get(
+      `SELECT SUM(CASE WHEN status IN ('queued','running') THEN 1 ELSE 0 END) AS pending,
+              SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+              COUNT(*) AS total
+         FROM media_tasks`,
+    ) || {};
+    return ok(res, { tasks: rows, counts, oss_enabled: Boolean(getOss().enabled) });
+  });
+
+  router.post('/admin/api/tasks/:id/refresh', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const result = await refreshTask(req.params.id);
+    if (!result.ok) return fail(res, 400, result.message || '刷新失败');
+    return ok(res, { task: result.task, message: result.message });
+  });
+
+  router.post('/admin/api/tasks/:id/store', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const result = await storeTaskMedia(req.params.id);
+    if (!result.ok) return fail(res, 400, result.message || '转存失败');
+    return ok(res, { url: result.url, task: getTask(req.params.id) });
+  });
+
+  router.delete('/admin/api/tasks', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req).catch(() => ({}));
+    const ids = Array.isArray(body.ids) ? body.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : [];
+    if (ids.length) {
+      const placeholders = ids.map(() => '?').join(', ');
+      q.run(`DELETE FROM media_tasks WHERE id IN (${placeholders})`, ...ids);
+      return ok(res, { removed: ids.length });
+    }
+    const before = q.get('SELECT COUNT(*) AS c FROM media_tasks')?.c || 0;
+    q.run('DELETE FROM media_tasks');
+    return ok(res, { removed: before });
   });
 
   /* 日志 */

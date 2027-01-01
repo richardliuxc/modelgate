@@ -4,6 +4,8 @@ import pageProviders from './views/providers.js';
 import pageModels from './views/models.js';
 import pageKeys from './views/keys.js';
 import pageLogs from './views/logs.js';
+import pagePlayground from './views/playground.js';
+import pageTasks from './views/tasks.js';
 import pageSettings from './views/settings.js';
 import pageDocs from './views/docs.js';
 
@@ -17,6 +19,8 @@ const state = {
 const ROUTES = {
   overview: { title: '概览', sub: '网关运行状态与今日用量', icon: 'gauge', group: '运行', render: pageOverview },
   logs: { title: '请求日志', sub: '每一次调用的去向、耗时与消耗', icon: 'list', group: '运行', render: pageLogs },
+  tasks: { title: '任务记录', sub: '图像 / 视频异步任务的状态与产物', icon: 'film', group: '运行', render: pageTasks },
+  playground: { title: '调试台', sub: '不切终端，直接测对话、出图与视频任务', icon: 'terminal', group: '运行', render: pagePlayground },
   providers: { title: '上游通道', sub: '接入国内外的对话、图像、视频模型服务', icon: 'server', group: '接入', render: pageProviders },
   models: { title: '模型库', sub: '上游模型如何向上游、下游暴露', icon: 'cube', group: '接入', render: pageModels },
   keys: { title: '对外密钥', sub: '发给应用或同事的 sk-gw Key 及额度', icon: 'key', group: '接入', render: pageKeys },
