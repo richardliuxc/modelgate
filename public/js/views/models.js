@@ -141,7 +141,18 @@ export default async function render(el, ctx) {
         <td>
           <div style="font-size:12.5px">${esc(m.provider_name)}</div>
           ${m.provider_enabled ? '' : '<div class="cell-sub" style="color:var(--danger)">通道已停用</div>'}
-          ${m.backups?.length ? `<div class="cell-sub" title="主通道失败时按顺序切换">备用 ${m.backups.length} 条</div>` : ''}
+          ${
+            m.backups?.length
+              ? `<div class="cell-sub" title="主通道失败时按顺序切换：\n${esc(
+                  m.backups
+                    .map(
+                      (b, i) =>
+                        `备用 ${i + 1} · ${providers.find((p) => String(p.id) === String(b.provider_id))?.name || '通道已删除'} · ${b.upstream_name}`,
+                    )
+                    .join('\n'),
+                )}">已配备选 ${m.backups.length}</div>`
+              : ''
+          }
         </td>
         <td class="mono small muted">${esc(m.upstream_name)}</td>
         <td class="num small muted">${m.input_price ? '¥' + m.input_price : '—'}</td>

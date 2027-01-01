@@ -1,9 +1,12 @@
-import { api, icon, esc, toast, KIND_LABEL, fmtMs } from '../core.js';
+import { api, icon, esc, toast, promptDialog, fmtMs, KIND_LABEL } from '../core.js';
 
 /* 调试台：不经过对外 Key，用管理会话直接打上游。
    目的只有一个——新接一条通道 / 新上一个模型时，不用切终端就能验收。 */
+
+const CASE_KEY = 'mg.pg.cases';
+
 export default async function render(el, ctx) {
-  const { models } = await api('/admin/api/models');
+  const [{ models }] = await Promise.all([api('/admin/api/models')]);
   const usable = models.filter((m) => m.provider_enabled);
   const byKind = (kind) => usable.filter((m) => m.kind === kind);
   const chatModels = byKind('chat').concat(byKind('embedding'));
@@ -42,24 +45,297 @@ export default async function render(el, ctx) {
   paint();
 }
 
-function modelOptions(list, kind) {
-  if (!list.length) return `<option value="">（模型库里还没有${KIND_LABEL[kind] || ''}模型）</option>`;
-  return list
-    .map(
-      (m) =>
-        `<option value="${esc(m.alias)}">${esc(m.alias)} · ${esc(m.provider_name)}${
-          m.kind_confidence === 'none' ? '（类型待确认）' : ''
-        }</option>`,
-    )
-    .join('');
+/* ---------------- 模型选择器 ----------------
+   90 多个模型用原生 select 找不着，换成可搜索 / 按通道分组 / 已停用与待确认沉底的自定义下拉。
+   默认优先落在「已启用且类型已确认」的模型上，免得首屏就是一个类型待确认的模型。 */
+
+function pickable(models, kind) {
+  const confirmable = (m) => m.kind_confidence !== 'none';
+  const rank = (m) =>
+    (m.enabled ? 0 : 4) + (confirmable(m) ? 0 : 2) + (m.kind === kind ? 0 : 1);
+  return models.slice().sort((a, b) => rank(a) - rank(b) || a.alias.localeCompare(b.alias));
+}
+
+function defaultAlias(models, kind) {
+  const list = models.filter((m) => m.enabled && m.kind_confidence !== 'none');
+  const sameKind = list.find((m) => m.kind === kind);
+  return (sameKind || list[0] || models.find((m) => m.enabled) || models[0] || {}).alias || '';
+}
+
+function modelPickerHtml(id, models, kind) {
+  if (!models.length) {
+    return `<div class="field" id="${id}"><label>模型</label>
+      <div class="mselect-empty">模型库里还没有${KIND_LABEL[kind] || ''}模型，先去「上游通道」拉取或手动登记一个。</div></div>`;
+  }
+  /* 按通道分组：组内有「可用且已确认」的排前面，整组也跟着往前排 */
+  const groups = new Map();
+  for (const m of models) {
+    const key = m.provider_name || '未知通道';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(m);
+  }
+  const ordered = [...groups.entries()]
+    .map(([provider, list]) => ({ provider, list: pickable(list, kind) }))
+    .sort((a, b) => {
+      const score = (g) => (g.list[0].enabled && g.list[0].kind_confidence !== 'none' ? 0 : 1);
+      return score(a) - score(b) || a.provider.localeCompare(b.provider);
+    });
+
+  return `<div class="field" id="${id}">
+    <label>模型</label>
+    <div class="mselect" data-box>
+      <button type="button" class="mselect-btn" data-toggle>
+        <span class="mselect-value" data-value>选择模型</span>
+        <span class="mselect-caret">${icon('chevron')}</span>
+      </button>
+      <div class="mselect-panel" data-panel hidden>
+        <div class="pick-tools">
+          <span class="ico">${icon('search')}</span>
+          <input class="input" data-search placeholder="搜模型名 / 上游模型名 / 通道" />
+          <span class="pick-count" data-count></span>
+        </div>
+        <div class="pick-list" data-list>
+          ${ordered
+            .map(
+              (g) => `<div class="pick-group" data-group>
+                <div class="pick-head"><span>${esc(g.provider)} · <i>${g.list.length}</i></span></div>
+                ${g.list
+                  .map(
+                    (m) => `<button type="button" class="pick-row ${m.enabled ? '' : 'off'}" data-alias="${esc(
+                      m.alias,
+                    )}" data-kw="${esc(`${m.alias} ${m.upstream_name || ''} ${m.provider_name || ''}`.toLowerCase())}">
+                      <span class="name">${esc(m.alias)}</span>
+                      ${m.kind_confidence === 'none' ? '<span class="tag pending">待确认</span>' : ''}
+                      ${m.enabled ? '' : '<span class="tag">已停用</span>'}
+                      <span class="spacer"></span>
+                      ${
+                        m.upstream_name && m.upstream_name !== m.alias
+                          ? `<span class="small muted mono">${esc(m.upstream_name)}</span>`
+                          : ''
+                      }
+                    </button>`,
+                  )
+                  .join('')}
+              </div>`,
+            )
+            .join('')}
+          <div class="pick-empty" data-empty hidden>没有匹配的模型，换个关键词试试。</div>
+        </div>
+      </div>
+    </div>
+    <div class="hint" data-hint></div>
+    <div class="mselect-warn" data-warn hidden></div>
+  </div>`;
+}
+
+function initModelPicker(root, models, kind) {
+  let notify = null;
+  const box = root.querySelector('[data-box]');
+  const toggle = root.querySelector('[data-toggle]');
+  const panel = root.querySelector('[data-panel]');
+  const valueEl = root.querySelector('[data-value]');
+  const searchEl = root.querySelector('[data-search]');
+  const listEl = root.querySelector('[data-list]');
+  const countEl = root.querySelector('[data-count]');
+  const emptyEl = root.querySelector('[data-empty]');
+  const rows = [...listEl.querySelectorAll('.pick-row')];
+  let alias = defaultAlias(models, kind);
+
+  const paint = () => {
+    const m = models.find((x) => x.alias === alias);
+    valueEl.textContent = m ? `${m.alias} · ${m.provider_name}` : '选择模型';
+    valueEl.classList.toggle('empty', !m);
+    rows.forEach((r) => r.classList.toggle('on', r.dataset.alias === alias));
+    notify?.(alias);
+  };
+
+  const filter = () => {
+    const kw = searchEl.value.trim().toLowerCase();
+    let shown = 0;
+    rows.forEach((r) => {
+      const hit = !kw || r.dataset.kw.includes(kw);
+      r.hidden = !hit;
+      if (hit) shown += 1;
+    });
+    listEl.querySelectorAll('[data-group]').forEach((g) => {
+      g.hidden = ![...g.querySelectorAll('.pick-row')].some((r) => !r.hidden);
+    });
+    emptyEl.hidden = shown > 0;
+    countEl.textContent = `${shown} 个`;
+  };
+
+  const open = (yes) => {
+    panel.hidden = !yes;
+    box.classList.toggle('open', yes);
+    if (yes) {
+      searchEl.value = '';
+      filter();
+      searchEl.focus();
+      rows.find((r) => r.dataset.alias === alias)?.scrollIntoView({ block: 'center' });
+    }
+  };
+
+  toggle.addEventListener('click', () => open(panel.hidden));
+  searchEl.addEventListener('input', filter);
+  root.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') open(false);
+  });
+  rows.forEach((r) =>
+    r.addEventListener('click', () => {
+      alias = r.dataset.alias;
+      paint();
+      open(false);
+    }),
+  );
+  document.addEventListener('click', (e) => {
+    if (!panel.hidden && !root.contains(e.target)) open(false);
+  });
+
+  paint();
+  return {
+    get value() {
+      return alias;
+    },
+    /* 选中的模型一变就通知外面刷新提示 */
+    onChange(fn) {
+      notify = fn;
+      fn?.(alias);
+    },
+  };
 }
 
 function modelHint(models, alias) {
   const m = models.find((x) => x.alias === alias);
-  if (!m) return '';
-  return `上游模型 <span class="mono">${esc(m.upstream_name)}</span> · 通道「${esc(m.provider_name)}」${
-    m.backups?.length ? ` · 有 ${m.backups.length} 条备用通道（调试台只测主通道）` : ''
+  if (!m) return { hint: '', warn: '' };
+  const backups = m.backups || [];
+  const hint = `上游模型 <span class="mono">${esc(m.upstream_name)}</span> · 通道「${esc(m.provider_name)}」${
+    backups.length
+      ? ` <span class="tag accent" title="${esc(backups.map((b) => b.upstream_name).join(' / '))}">已配备选 ${backups.length}</span> <span class="small muted">调试台只测主通道</span>`
+      : ''
   }`;
+  const warn =
+    !m.enabled
+      ? '这个模型在模型库里是停用状态，对外调不通；调试台仍可直连上游，但要放给外部使用记得先启用。'
+      : m.kind_confidence === 'none'
+        ? '这个模型的类型还没确认，先按对话处理，可能走错接口；确认类型后再测更稳。'
+        : '';
+  return { hint, warn };
+}
+
+function wireHint(models, picker, root) {
+  const hint = root.querySelector('[data-hint]');
+  const warn = root.querySelector('[data-warn]');
+  const sync = () => {
+    const r = modelHint(models, picker.value);
+    hint.innerHTML = r.hint;
+    warn.textContent = r.warn;
+    warn.hidden = !r.warn;
+  };
+  sync();
+  return sync;
+}
+
+/* ---------------- 用例：存在本机浏览器里，填回来不用重敲 ---------------- */
+
+const readCases = () => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CASE_KEY) || '[]');
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+};
+const writeCases = (list) => localStorage.setItem(CASE_KEY, JSON.stringify(list.slice(0, 40)));
+
+function caseBar(tab, ctx) {
+  return `<span class="spacer"></span>
+    <button class="btn xs" type="button" data-case-save>${icon('save')}保存用例</button>
+    <div class="case-wrap">
+      <button class="btn xs" type="button" data-case-open>${icon('list')}用例<span class="seg-count" data-case-count>0</span></button>
+      <div class="case-pop" data-case-pop hidden></div>
+    </div>`;
+}
+
+function initCaseBar(root, tab, collect, apply) {
+  const saveBtn = root.querySelector('[data-case-save]');
+  const openBtn = root.querySelector('[data-case-open]');
+  const pop = root.querySelector('[data-case-pop]');
+  const countEl = root.querySelector('[data-case-count]');
+
+  const syncCount = () => {
+    const n = readCases().filter((c) => c.tab === tab).length;
+    countEl.textContent = n;
+    openBtn.disabled = !n;
+    openBtn.title = n ? '填入之前保存的用例' : '还没有保存过用例';
+  };
+
+  const paintPop = () => {
+    const list = readCases().filter((c) => c.tab === tab);
+    pop.innerHTML = list.length
+      ? list
+          .map(
+            (c, i) => `<div class="case-row">
+              <button type="button" class="case-fill" data-fill="${i}">
+                <span class="case-name">${esc(c.name)}</span>
+                <span class="case-meta mono">${esc(c.alias)}${c.temp !== '' && c.temp !== undefined ? ` · T${esc(String(c.temp))}` : ''}</span>
+              </button>
+              <button type="button" class="icon-btn danger" data-drop="${i}" title="删除用例">${icon('trash')}</button>
+            </div>`,
+          )
+          .join('')
+      : '<div class="case-empty">还没有保存过用例</div>';
+  };
+
+  saveBtn.addEventListener('click', async () => {
+    const name = await promptDialog({
+      title: '保存用例',
+      message: '给这套参数起个名字，下次一键填回来。',
+      label: '用例名',
+      placeholder: '比如：深搜渠道 · 逻辑核对',
+      confirmText: '保存',
+    });
+    if (!name) return;
+    const list = readCases();
+    list.unshift({ name, tab, ...collect() });
+    writeCases(list);
+    syncCount();
+    toast('用例已保存');
+  });
+
+  openBtn.addEventListener('click', () => {
+    if (pop.hidden) paintPop();
+    pop.hidden = !pop.hidden;
+    openBtn.classList.toggle('on', !pop.hidden);
+  });
+
+  pop.addEventListener('click', (e) => {
+    const fill = e.target.closest('[data-fill]')?.dataset.fill;
+    const drop = e.target.closest('[data-drop]')?.dataset.drop;
+    const list = readCases().filter((c) => c.tab === tab);
+    if (fill !== undefined) {
+      apply(list[Number(fill)]);
+      pop.hidden = true;
+      openBtn.classList.remove('on');
+      toast('用例已填入');
+    }
+    if (drop !== undefined) {
+      const target = list[Number(drop)];
+      writeCases(readCases().filter((c) => !(c.tab === tab && c.name === target.name)));
+      paintPop();
+      syncCount();
+      toast('用例已删除');
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!pop.hidden && !root.querySelector('.case-wrap').contains(e.target)) {
+      pop.hidden = true;
+      openBtn.classList.remove('on');
+    }
+  });
+
+  syncCount();
+  return syncCount;
 }
 
 /* ---------------- 对话 ---------------- */
@@ -70,32 +346,37 @@ function paintChat(host, models, ctx) {
       <div class="card-head"><h2>对话测试</h2><span class="sub">流式输出，和真实调用一样走上游 chat/completions</span></div>
       <div class="card-body">
         <div class="form-grid">
-          <div class="field">
-            <label>模型</label>
-            <select class="select" id="cp-model">${modelOptions(models, 'chat')}</select>
-            <div class="hint" id="cp-hint"></div>
-          </div>
+          ${modelPickerHtml('cp-picker', models, 'chat')}
           <div class="field">
             <label>温度（留空用上游默认）</label>
-            <input class="input tnum" id="cp-temp" type="number" step="0.1" min="0" max="2" placeholder="0.7" />
+            <div class="input-group">
+              <input class="input tnum" id="cp-temp" type="number" step="0.1" min="0" max="2" placeholder="0.7" />
+              <button class="btn xs" type="button" id="cp-temp-reset" title="清空，改用上游默认">默认</button>
+            </div>
+            <div class="hint">常见范围 0 ~ 2：越小越稳，越大越发散；留空就是上游默认。</div>
           </div>
           <div class="field full">
             <label>系统提示（可留空）</label>
-            <input class="input" id="cp-system" placeholder="You are a helpful assistant." />
+            <textarea class="textarea" id="cp-system" rows="2" placeholder="You are a helpful assistant."></textarea>
+            <div class="hint">多行也行，回车换行不会直接发送。</div>
           </div>
         </div>
         <div class="row" style="margin-top:12px;gap:8px">
           <label class="switch"><input type="checkbox" id="cp-stream" checked /><span class="track"></span><span class="small muted">流式</span></label>
-          <span class="spacer"></span>
-          <button class="btn" id="cp-clear">清空对话</button>
+          ${caseBar('chat', ctx)}
         </div>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head"><h2>对话记录</h2><span class="sub" id="cp-meta"></span></div>
+      <div class="card-head">
+        <h2>对话记录</h2>
+        <span class="sub" id="cp-meta"></span>
+        <span class="spacer"></span>
+        <button class="btn xs" id="cp-clear" title="清空当前对话记录">${icon('trash')}清空</button>
+      </div>
       <div class="card-body">
-        <div class="chat-log" id="cp-log"><div class="chat-empty">还没有消息，上面写一句试试。</div></div>
+        <div class="chat-log" id="cp-log"><div class="chat-empty">还没有消息，下面写一句试试。</div></div>
         <div class="row" style="margin-top:12px;gap:8px">
           <textarea class="textarea" id="cp-input" rows="2" placeholder="输入内容，回车发送（Shift+回车换行）"></textarea>
           <button class="btn primary" id="cp-send2">${icon('bolt')}发送</button>
@@ -106,16 +387,41 @@ function paintChat(host, models, ctx) {
   const history = [];
   const log = host.querySelector('#cp-log');
   const input = host.querySelector('#cp-input');
-  const modelSel = host.querySelector('#cp-model');
-  const hint = host.querySelector('#cp-hint');
+  const tempEl = host.querySelector('#cp-temp');
+  const systemEl = host.querySelector('#cp-system');
+  const picker = initModelPicker(host.querySelector('#cp-picker'), models, 'chat');
+  picker.onChange(wireHint(models, picker, host.querySelector('#cp-picker')));
 
-  const syncHint = () => (hint.innerHTML = modelHint(models, modelSel.value));
-  modelSel.addEventListener('change', syncHint);
-  syncHint();
+  /* 系统提示按内容自适应高度，写多行 prompt 不用挤在一行里 */
+  const grow = () => {
+    systemEl.style.height = 'auto';
+    systemEl.style.height = `${Math.min(systemEl.scrollHeight + 2, 160)}px`;
+  };
+  systemEl.addEventListener('input', grow);
+
+  initCaseBar(
+    host,
+    'chat',
+    () => ({
+      alias: picker.value,
+      temp: tempEl.value,
+      system: systemEl.value,
+      stream: host.querySelector('#cp-stream').checked,
+    }),
+    (c) => {
+      if (!c) return;
+      const m = models.find((x) => x.alias === c.alias);
+      if (m) host.querySelector('#cp-picker').querySelector(`.pick-row[data-alias="${CSS.escape(c.alias)}"]`)?.click();
+      tempEl.value = c.temp ?? '';
+      systemEl.value = c.system ?? '';
+      grow();
+      host.querySelector('#cp-stream').checked = c.stream !== false;
+    },
+  );
 
   const paintLog = () => {
     if (!history.length) {
-      log.innerHTML = '<div class="chat-empty">还没有消息，上面写一句试试。</div>';
+      log.innerHTML = '<div class="chat-empty">还没有消息，下面写一句试试。</div>';
       return;
     }
     log.innerHTML = history
@@ -132,11 +438,11 @@ function paintChat(host, models, ctx) {
   const send = async () => {
     const text = input.value.trim();
     if (!text) return toast('先写点什么', 'err');
-    const alias = modelSel.value;
+    const alias = picker.value;
     if (!alias) return toast('先在模型库里导入模型', 'err');
-    const system = host.querySelector('#cp-system').value.trim();
+    const system = systemEl.value.trim();
     const stream = host.querySelector('#cp-stream').checked;
-    const tempVal = host.querySelector('#cp-temp').value;
+    const tempVal = tempEl.value;
     input.value = '';
     history.push({ role: 'user', content: text });
     paintLog();
@@ -221,6 +527,15 @@ function paintChat(host, models, ctx) {
   };
 
   host.querySelector('#cp-send2').addEventListener('click', send);
+  tempEl.addEventListener('input', () => {
+    const v = Number(tempEl.value);
+    tempEl.classList.toggle('out-of-range', tempEl.value !== '' && (Number.isNaN(v) || v < 0 || v > 2));
+  });
+  host.querySelector('#cp-temp-reset').addEventListener('click', () => {
+    tempEl.value = '';
+    tempEl.classList.remove('out-of-range');
+    tempEl.focus();
+  });
   host.querySelector('#cp-clear').addEventListener('click', () => {
     history.length = 0;
     paintLog();
@@ -242,11 +557,7 @@ function paintImage(host, models, ctx) {
       <div class="card-head"><h2>文生图测试</h2><span class="sub">同步接口，出图直接预览；产物会同时出现在「任务记录」里</span></div>
       <div class="card-body">
         <div class="form-grid">
-          <div class="field">
-            <label>模型</label>
-            <select class="select" id="ip-model">${modelOptions(models, 'image')}</select>
-            <div class="hint" id="ip-hint"></div>
-          </div>
+          ${modelPickerHtml('ip-picker', models, 'image')}
           <div class="field">
             <label>尺寸（留空用上游默认）</label>
             <input class="input mono" id="ip-size" placeholder="1024x1024" />
@@ -256,8 +567,8 @@ function paintImage(host, models, ctx) {
             <textarea class="textarea" id="ip-prompt" rows="3" placeholder="一只在窗边晒太阳的橘猫，电影感光线"></textarea>
           </div>
         </div>
-        <div class="row" style="margin-top:12px">
-          <span class="spacer"></span>
+        <div class="row" style="margin-top:12px;gap:8px">
+          ${caseBar('image', ctx)}
           <button class="btn primary" id="ip-send">${icon('image')}生成</button>
         </div>
       </div>
@@ -267,16 +578,26 @@ function paintImage(host, models, ctx) {
       <div class="card-body" id="ip-result"><div class="chat-empty">还没有生成结果。</div></div>
     </div>`;
 
-  const modelSel = host.querySelector('#ip-model');
-  const hint = host.querySelector('#ip-hint');
-  const syncHint = () => (hint.innerHTML = modelHint(models, modelSel.value));
-  modelSel.addEventListener('change', syncHint);
-  syncHint();
+  const picker = initModelPicker(host.querySelector('#ip-picker'), models, 'image');
+  picker.onChange(wireHint(models, picker, host.querySelector('#ip-picker')));
+  const promptEl = host.querySelector('#ip-prompt');
+  const sizeEl = host.querySelector('#ip-size');
+  initCaseBar(
+    host,
+    'image',
+    () => ({ alias: picker.value, prompt: promptEl.value, size: sizeEl.value }),
+    (c) => {
+      if (!c) return;
+      host.querySelector('#ip-picker').querySelector(`.pick-row[data-alias="${CSS.escape(c.alias)}"]`)?.click();
+      promptEl.value = c.prompt || '';
+      sizeEl.value = c.size || '';
+    },
+  );
 
   host.querySelector('#ip-send').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
-    const alias = modelSel.value;
-    const prompt = host.querySelector('#ip-prompt').value.trim();
+    const alias = picker.value;
+    const prompt = promptEl.value.trim();
     if (!alias) return toast('先在模型库里导入图像模型', 'err');
     if (!prompt) return toast('先写提示词', 'err');
     btn.disabled = true;
@@ -285,7 +606,7 @@ function paintImage(host, models, ctx) {
     try {
       const res = await api('/admin/api/playground/image', {
         method: 'POST',
-        body: { alias, prompt, size: host.querySelector('#ip-size').value.trim() },
+        body: { alias, prompt, size: sizeEl.value.trim() },
       });
       host.querySelector('#ip-meta').textContent = `${fmtMs(Date.now() - started)} · 任务 #${res.task_id}`;
       const url = res.media_url;
@@ -320,11 +641,7 @@ function paintVideo(host, models, ctx) {
       <div class="card-head"><h2>文生视频测试</h2><span class="sub">异步任务：提交后到「任务记录」里刷新状态、看产物</span></div>
       <div class="card-body">
         <div class="form-grid">
-          <div class="field">
-            <label>模型</label>
-            <select class="select" id="vp-model">${modelOptions(models, 'video')}</select>
-            <div class="hint" id="vp-hint"></div>
-          </div>
+          ${modelPickerHtml('vp-picker', models, 'video')}
           <div class="field">
             <label>提交路径（按上游文档填）</label>
             <input class="input mono" id="vp-endpoint" value="videos" />
@@ -339,8 +656,8 @@ function paintVideo(host, models, ctx) {
             <textarea class="textarea mono" id="vp-extra" rows="2" placeholder='{"duration": 5, "size": "1280x720"}'></textarea>
           </div>
         </div>
-        <div class="row" style="margin-top:12px">
-          <span class="spacer"></span>
+        <div class="row" style="margin-top:12px;gap:8px">
+          ${caseBar('video', ctx)}
           <button class="btn primary" id="vp-send">${icon('film')}提交任务</button>
         </div>
       </div>
@@ -350,20 +667,32 @@ function paintVideo(host, models, ctx) {
       <div class="card-body" id="vp-result"><div class="chat-empty">还没有提交任务。</div></div>
     </div>`;
 
-  const modelSel = host.querySelector('#vp-model');
-  const hint = host.querySelector('#vp-hint');
-  const syncHint = () => (hint.innerHTML = modelHint(models, modelSel.value));
-  modelSel.addEventListener('change', syncHint);
-  syncHint();
+  const picker = initModelPicker(host.querySelector('#vp-picker'), models, 'video');
+  picker.onChange(wireHint(models, picker, host.querySelector('#vp-picker')));
+  const promptEl = host.querySelector('#vp-prompt');
+  const endpointEl = host.querySelector('#vp-endpoint');
+  const extraEl = host.querySelector('#vp-extra');
+  initCaseBar(
+    host,
+    'video',
+    () => ({ alias: picker.value, prompt: promptEl.value, endpoint: endpointEl.value, extra: extraEl.value }),
+    (c) => {
+      if (!c) return;
+      host.querySelector('#vp-picker').querySelector(`.pick-row[data-alias="${CSS.escape(c.alias)}"]`)?.click();
+      promptEl.value = c.prompt || '';
+      endpointEl.value = c.endpoint || 'videos';
+      extraEl.value = c.extra || '';
+    },
+  );
 
   host.querySelector('#vp-send').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
-    const alias = modelSel.value;
-    const prompt = host.querySelector('#vp-prompt').value.trim();
+    const alias = picker.value;
+    const prompt = promptEl.value.trim();
     if (!alias) return toast('先在模型库里导入视频模型', 'err');
     if (!prompt) return toast('先写提示词', 'err');
     let extra = null;
-    const rawExtra = host.querySelector('#vp-extra').value.trim();
+    const rawExtra = extraEl.value.trim();
     if (rawExtra) {
       try {
         extra = JSON.parse(rawExtra);
@@ -377,7 +706,7 @@ function paintVideo(host, models, ctx) {
     try {
       const res = await api('/admin/api/playground/video', {
         method: 'POST',
-        body: { alias, prompt, endpoint: host.querySelector('#vp-endpoint').value.trim() || 'videos', extra },
+        body: { alias, prompt, endpoint: endpointEl.value.trim() || 'videos', extra },
       });
       host.querySelector('#vp-meta').textContent = `${fmtMs(Date.now() - started)} · 任务 #${res.task_id}`;
       host.querySelector('#vp-result').innerHTML = `
