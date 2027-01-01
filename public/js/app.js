@@ -83,6 +83,7 @@ function shellHtml() {
           <button class="btn sm" id="btn-copy-addr">${icon('copy')}复制地址</button>
         </div>
       </header>
+      <div class="update-bar" id="expose-bar" hidden></div>
       <div class="update-bar" id="update-bar" hidden></div>
       <main class="content" id="page"></main>
     </div>
@@ -194,6 +195,23 @@ function renderShell() {
   window.addEventListener('hashchange', route);
   route();
   checkUpdateBar();
+  checkExposure();
+}
+
+/* 监听地址不是本机时，管理端就是「谁都能访问」的状态，顶栏必须一直提醒 */
+async function checkExposure() {
+  const bar = document.getElementById('expose-bar');
+  if (!bar) return;
+  try {
+    const ping = await api('/admin/api/ping');
+    if (ping.loopback) return;
+    bar.hidden = false;
+    bar.classList.add('danger');
+    bar.innerHTML = `<span>${icon('alert')}</span><div><b>这个网关正监听 ${esc(ping.host || '0.0.0.0')}，管理端对整个网络开放。</b>
+      <span class="small">只在内网自用就把它限制回 127.0.0.1；真要对外，请在前面套一层反向代理 + HTTPS，只暴露 /v1/ 接口。</span></div>`;
+  } catch {
+    /* 拿不到就静默，别在控制台里刷错误 */
+  }
 }
 
 const UPDATE_SKIP_KEY = 'mg-update-skip';

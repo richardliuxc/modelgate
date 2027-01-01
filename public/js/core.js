@@ -142,6 +142,38 @@ export function confirmDialog({ title, message, confirmText = '确认', danger =
   });
 }
 
+/* 需要一个输入值时用它：返回字符串，取消返回 null */
+export function promptDialog({ title, message = '', label = '', placeholder = '', value = '', confirmText = '确定', type = 'text' }) {
+  return new Promise((resolve) => {
+    modal({
+      title,
+      body: `<div class="small" style="color:var(--text-2);line-height:1.7">${esc(message)}</div>
+             <div class="field" style="margin-top:12px">
+               <label>${esc(label)}</label>
+               <input class="input" data-input type="${type}" placeholder="${esc(placeholder)}" value="${esc(value)}" />
+             </div>`,
+      foot: `<span class="left"></span>
+             <button class="btn" data-cancel>取消</button>
+             <button class="btn primary" data-ok>${esc(confirmText)}</button>`,
+      onMount(root, close) {
+        const input = root.querySelector('[data-input]');
+        setTimeout(() => input.focus(), 30);
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') root.querySelector('[data-ok]').click();
+        });
+        root.querySelector('[data-cancel]').onclick = () => {
+          close();
+          resolve(null);
+        };
+        root.querySelector('[data-ok]').onclick = () => {
+          close();
+          resolve(input.value);
+        };
+      },
+    });
+  });
+}
+
 /* ---------- 格式化 ---------- */
 
 export function fmtNum(n) {

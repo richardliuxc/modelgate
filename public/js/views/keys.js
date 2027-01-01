@@ -25,6 +25,13 @@ export default async function render(el, ctx) {
       const k = keys.find((x) => x.id === btn.dataset.id);
       const act = btn.dataset.act;
       if (act === 'reveal') {
+        /* 完整 Key 等于一把可以对外调用的凭据，复制前先让用户确认这次操作 */
+        const sure = await confirmDialog({
+          title: `复制密钥「${k.name}」的完整 Key`,
+          message: '完整 Key 可以直接调用网关，复制后会留在剪贴板里，可能被其他应用读到。只在需要配置客户端时复制。',
+          confirmText: '复制',
+        });
+        if (!sure) return;
         const res = await api(`/admin/api/keys/${k.id}/reveal`);
         copyText(res.key, '完整 Key 已复制');
       }
@@ -103,18 +110,39 @@ function keyCard(k) {
   </div>`;
 }
 
-/* 选模型：模型一多纯滚动找不着，这里给搜索 + 分组吸顶 + 分组全选，
+/* 选模型：模型一多纯滚动找不着，这里给搜索 + 类型多选 + 上游筛选 + 分组吸顶 + 分组全选，
    已停用的模型也标出来——白名单里挂着停用模型，对外其实调不通 */
 function modelsPicker(models, selected) {
   const groups = MODEL_KINDS.map((kind) => ({ kind, list: models.filter((m) => m.kind === kind) })).filter(
     (g) => g.list.length,
   );
+  const providers = [...new Set(models.map((m) => m.provider_name).filter(Boolean))].sort();
+  const countOf = (kind) => models.filter((m) => m.kind === kind).length;
   return `<div class="pick-box">
     <div class="pick-tools">
       <span class="ico">${icon('search')}</span>
-      <input class="input" id="pick-search" placeholder="搜模型名 / 上游通道" />
-      <span class="pick-count" id="pick-count">已选 0 个</span>
+      <input class="input" id="pick-search" placeholder="搜模型名 / 上游模型名" />
+      <button class="btn xs pick-count-btn" type="button" id="pick-only-selected" title="只看当前已勾选的模型">已选 0 个</button>
       <button class="btn xs" type="button" id="pick-clear">清空</button>
+    </div>
+    <div class="pick-filters">
+      <div class="pick-kinds" id="pick-kinds">
+        <button class="pk on" type="button" data-kind="all">全部<i>${models.length}</i></button>
+        ${MODEL_KINDS.map(
+          (kind) =>
+            `<button class="pk" type="button" data-kind="${kind}">${KIND_LABEL[kind]}<i>${countOf(kind)}</i></button>`,
+        ).join('')}
+      </div>
+      <span class="spacer"></span>
+      ${
+        providers.length > 1
+          ? `<select class="select pick-upstream" id="pick-provider" title="按上游通道筛选">
+              <option value="">全部通道</option>
+              ${providers.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}
+            </select>`
+          : ''
+      }
+      <button class="pk pk-toggle" type="button" id="pick-hide-off" title="隐藏模型库里已停用的模型">隐藏已停用</button>
     </div>
     <div class="pick-list" id="pick-list">
       ${groups
@@ -128,7 +156,11 @@ function modelsPicker(models, selected) {
             </div>
             ${g.list
               .map(
-                (m) => `<label class="pick-row ${m.enabled ? '' : 'off'}" title="${
+                (m) => `<label class="pick-row ${m.enabled ? '' : 'off'}" data-kind="${g.kind}" data-enabled="${
+                  m.enabled ? '1' : '0'
+                }" data-name="${esc(m.alias.toLowerCase())}" data-provider="${esc(
+                  m.provider_name || '',
+                )}" data-upstream="${esc(m.upstream_name || '')}" title="${
                   m.enabled ? esc(m.upstream_name) : '模型库已停用该模型，对外暂不可用'
                 }">
                   <input type="checkbox" data-model="${esc(m.alias)}" ${selected.includes(m.alias) ? 'checked' : ''} />
@@ -147,67 +179,146 @@ function modelsPicker(models, selected) {
   </div>`;
 }
 
-/* 选模型面板的交互：搜索过滤、分组全选/反选、已选计数（含已停用提示） */
+/* 选模型面板的交互：搜索、类型多选（可与关键词叠加）、按上游筛、隐藏停用、
+   分组全选（默认跳过已停用）、只看已选（快速核对最终放行了哪些） */
 function initPicker(panel) {
   const list = panel.querySelector('#pick-list');
   if (!list) return;
-  const countEl = panel.querySelector('#pick-count');
+  const searchEl = panel.querySelector('#pick-search');
+  const countBtn = panel.querySelector('#pick-only-selected');
+  const providerEl = panel.querySelector('#pick-provider');
+  const hideOffBtn = panel.querySelector('#pick-hide-off');
+  const kindBtns = [...panel.querySelectorAll('#pick-kinds .pk')];
+  const emptyEl = list.querySelector('.pick-empty');
+
   const boxes = () => [...list.querySelectorAll('[data-model]')];
 
-  const disabledSelected = () =>
-    [...list.querySelectorAll('.pick-row.off')].filter((row) => row.querySelector('[data-model]').checked).length;
+  let kinds = new Set(); /* 空集合 = 全部 */
+  let onlySelected = false;
+  let hideOff = false;
 
-  const sync = () => {
-    const on = boxes().filter((b) => b.checked).length;
-    const off = disabledSelected();
-    countEl.textContent = `已选 ${on} 个${off ? `（其中 ${off} 个已停用）` : ''}`;
+  const hit = (row) => {
+    const kw = searchEl.value.trim().toLowerCase();
+    if (kw) {
+      const hay = `${row.dataset.name} ${row.dataset.provider} ${row.dataset.upstream}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    if (kinds.size && !kinds.has(row.dataset.kind)) return false;
+    if (providerEl && providerEl.value && row.dataset.provider !== providerEl.value) return false;
+    if (hideOff && row.dataset.enabled !== '1') return false;
+    if (onlySelected && !row.querySelector('[data-model]').checked) return false;
+    return true;
   };
 
-  panel.querySelector('#pick-search').addEventListener('input', (e) => {
-    const kw = e.target.value.trim().toLowerCase();
-    let visibleGroups = 0;
+  /* 分组按钮文案跟着当前可见行的勾选状态走 */
+  const syncGroupBtns = () => {
+    list.querySelectorAll('.pick-group').forEach((g) => {
+      const btn = g.querySelector('[data-group-all]');
+      if (!btn) return;
+      const visible = [...g.querySelectorAll('.pick-row')].filter((row) => !row.hidden);
+      const enabledRows = visible.filter((row) => row.dataset.enabled === '1');
+      const allOn = enabledRows.length > 0 && enabledRows.every((row) => row.querySelector('[data-model]').checked);
+      btn.textContent = allOn ? '取消本组' : '全选本组';
+    });
+  };
+
+  const syncCount = () => {
+    const all = boxes();
+    const on = all.filter((b) => b.checked).length;
+    const off = all.filter((b) => b.checked && b.closest('.pick-row').dataset.enabled !== '1').length;
+    countBtn.textContent = onlySelected
+      ? `只看已选 · ${on} 个`
+      : `已选 ${on} 个${off ? `（其中 ${off} 个已停用）` : ''}`;
+    countBtn.classList.toggle('on', onlySelected);
+  };
+
+  /* 过滤：按关键词 / 类型 / 上游 / 停用 / 已选 一起收，分组标题顺带标出命中数 */
+  const apply = () => {
+    let visible = 0;
     list.querySelectorAll('.pick-group').forEach((g) => {
       let shown = 0;
       g.querySelectorAll('.pick-row').forEach((row) => {
-        const name = row.querySelector('.name').textContent.toLowerCase();
-        const prov = row.querySelector('.tag:last-child').textContent.toLowerCase();
-        const hit = !kw || name.includes(kw) || prov.includes(kw);
-        row.hidden = !hit;
-        if (hit) shown += 1;
+        const ok = hit(row);
+        row.hidden = !ok;
+        if (ok) shown += 1;
       });
       g.hidden = shown === 0;
-      if (shown) visibleGroups += 1;
-      /* 搜索时在分组头标出命中数量，避免和分组总数量混淆 */
-      const headTitle = g.querySelector('.pick-head > span:first-child');
-      if (headTitle) {
-        if (!headTitle.dataset.orig) headTitle.dataset.orig = headTitle.innerHTML;
-        headTitle.innerHTML = kw ? `${headTitle.dataset.orig.replace(/\s*·\s*匹配 \d+$/, '')} · 匹配 ${shown}` : headTitle.dataset.orig;
+      visible += shown;
+      const head = g.querySelector('.pick-head > span:first-child');
+      if (head) {
+        if (!head.dataset.orig) head.dataset.orig = head.innerHTML;
+        const filtering = Boolean(searchEl.value.trim() || kinds.size || (providerEl && providerEl.value) || hideOff || onlySelected);
+        head.innerHTML = filtering
+          ? `${head.dataset.orig.replace(/\s*·\s*匹配 \d+$/, '')} · 匹配 ${shown}`
+          : head.dataset.orig;
       }
-      const all = g.querySelector('[data-group-all]');
-      if (all) all.textContent = '全选本组';
     });
-    const empty = list.querySelector('.pick-empty');
-    if (empty) empty.hidden = visibleGroups > 0;
+    if (emptyEl) {
+      emptyEl.textContent = onlySelected ? '还没有勾选任何模型，取消「只看已选」再挑。' : '没有匹配的模型，换个条件试试。';
+      emptyEl.hidden = visible > 0;
+    }
+    syncGroupBtns();
+    syncCount();
+  };
+
+  /* 类型标签：可多选叠加，「全部」清空其他；取消到空自动回到「全部」 */
+  const syncKindBtns = () => {
+    kindBtns.forEach((btn) => {
+      const isAll = btn.dataset.kind === 'all';
+      btn.classList.toggle('on', isAll ? kinds.size === 0 : kinds.has(btn.dataset.kind));
+    });
+  };
+
+  kindBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.kind;
+      if (kind === 'all') {
+        kinds = new Set();
+      } else if (kinds.has(kind)) {
+        kinds.delete(kind);
+      } else {
+        kinds.add(kind);
+      }
+      syncKindBtns();
+      apply();
+    });
+  });
+
+  searchEl.addEventListener('input', apply);
+  providerEl?.addEventListener('change', apply);
+
+  hideOffBtn.addEventListener('click', () => {
+    hideOff = !hideOff;
+    hideOffBtn.classList.toggle('on', hideOff);
+    apply();
+  });
+
+  countBtn.addEventListener('click', () => {
+    onlySelected = !onlySelected;
+    apply();
   });
 
   panel.querySelector('#pick-clear').addEventListener('click', () => {
     boxes().forEach((b) => (b.checked = false));
-    sync();
+    apply();
   });
 
   list.querySelectorAll('[data-group-all]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const group = btn.closest('.pick-group');
-      const rows = [...group.querySelectorAll('.pick-row')].filter((row) => !row.hidden);
-      const allOn = rows.length && rows.every((row) => row.querySelector('[data-model]').checked);
-      rows.forEach((row) => (row.querySelector('[data-model]').checked = !allOn));
-      btn.textContent = allOn ? '全选本组' : '取消本组';
-      sync();
+      const visible = [...group.querySelectorAll('.pick-row')].filter((row) => !row.hidden);
+      /* 全选只挑「可见 + 启用」的，避免一次把已停用的模型也塞进白名单 */
+      const enabledRows = visible.filter((row) => row.dataset.enabled === '1');
+      const allOn = enabledRows.length > 0 && enabledRows.every((row) => row.querySelector('[data-model]').checked);
+      (allOn ? visible : enabledRows).forEach((row) => {
+        row.querySelector('[data-model]').checked = !allOn;
+      });
+      apply();
     });
   });
 
-  boxes().forEach((b) => b.addEventListener('change', sync));
-  sync();
+  boxes().forEach((b) => b.addEventListener('change', apply));
+  apply();
 }
 
 function openCreate(models, ctx) {

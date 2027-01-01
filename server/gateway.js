@@ -5,6 +5,35 @@ import { decrypt, hashApiKey } from './crypto.js';
 import { readBody, sendJson, fail, clientIp } from './http.js';
 import { resolveUrl } from './admin.js';
 import { transferUrl } from './oss.js';
+import { getCachedKey, putCachedKey } from './key-cache.js';
+
+/* 请求体上限按端点分档：护栏是「一个进程别被单个大请求顶爆内存」，
+   所以聊天类给 8MB，图片/音频/视频类给 32MB（base64 素材本来就大），其余 4MB。 */
+function bodyLimitFor(suffix) {
+  if (/^(chat\/completions|responses|completions|embeddings|messages)/.test(suffix)) return 8 * 1024 * 1024;
+  if (/^(images|image|audio|videos|video|music|files)/.test(suffix)) return 32 * 1024 * 1024;
+  return 4 * 1024 * 1024;
+}
+
+/* 上游地址体检：自用环境常见「上游就在本机/局域网」（ollama、one-api、自建中转），
+   所以 loopback 与私网一律放行；只默认拦掉云元数据段和保留段，通道里可显式放行。 */
+const BLOCKED_HOSTS = [
+  [/^169\.254\./, '169.254.0.0/16 云元数据地址段'],
+  [/^0\./, '0.0.0.0/8 保留地址段'],
+];
+
+function blockedHostReason(url) {
+  let host = '';
+  try {
+    host = new URL(url).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    return '上游地址不是合法 URL';
+  }
+  for (const [pattern, label] of BLOCKED_HOSTS) {
+    if (pattern.test(host)) return label;
+  }
+  return '';
+}
 
 /* ---------- 限流（进程内） ---------- */
 
@@ -25,6 +54,17 @@ function hitRpm(keyId, rpm) {
 
 /* ---------- 鉴权 ---------- */
 
+/* Key 行缓存：每个请求都要按 key_hash 查一次库，长连接一多就是纯开销。
+   缓存 10 秒；管理端改 Key 时清缓存，不必等 TTL。 */
+
+function lookupKey(hash) {
+  const cached = getCachedKey(hash);
+  if (cached) return cached;
+  const row = q.get('SELECT * FROM api_keys WHERE key_hash = ?', hash) || null;
+  putCachedKey(hash, row);
+  return row;
+}
+
 function bearerToken(req) {
   const raw = req.headers.authorization || '';
   if (raw.toLowerCase().startsWith('bearer ')) return raw.slice(7).trim();
@@ -34,7 +74,8 @@ function bearerToken(req) {
 function authenticate(req) {
   const token = bearerToken(req);
   if (!token) return { error: { status: 401, message: '缺少 API Key（Authorization: Bearer sk-gw-…）', code: 'missing_key' } };
-  const row = q.get('SELECT * FROM api_keys WHERE key_hash = ?', hashApiKey(token));
+  const hash = hashApiKey(token);
+  const row = lookupKey(hash);
   if (!row) return { error: { status: 401, message: 'API Key 无效', code: 'invalid_key' } };
   if (!row.enabled) return { error: { status: 403, message: 'API Key 已停用', code: 'key_disabled' } };
   if (row.expires_at && row.expires_at < Date.now()) {
@@ -47,6 +88,8 @@ function authenticate(req) {
   if (!limited.ok) {
     return { error: { status: 429, message: `请求过快，${limited.retryAfter} 秒后重试`, code: 'rate_limited' } };
   }
+  /* 把命中的 hash 挂在行上，额度回写缓存时不用再把明文 Key 传一圈 */
+  row.__hash = hash;
   return { key: row, allowed: safeArr(row.allowed) };
 }
 
@@ -66,7 +109,8 @@ function findModel(name) {
   return (
     q.get(
       `SELECT m.*, p.name AS provider_name, p.base_url, p.api_key_enc, p.auth_style, p.auth_header,
-              p.extra_headers, p.timeout_ms, p.enabled AS provider_enabled, p.id AS provider_id
+              p.extra_headers, p.timeout_ms, p.enabled AS provider_enabled, p.id AS provider_id,
+              p.allow_metadata
          FROM models m JOIN providers p ON p.id = m.provider_id
         WHERE (m.alias = ? OR m.upstream_name = ?)`,
       name,
@@ -105,8 +149,8 @@ function writeLog(entry) {
   try {
     q.run(
       `INSERT INTO logs (ts, key_id, key_name, provider_id, provider_name, model, kind, status, latency_ms,
-                         prompt_tokens, completion_tokens, total_tokens, ip, error, detail)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                         prompt_tokens, completion_tokens, total_tokens, ip, error, detail, usage_estimated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       Date.now(),
       entry.key_id || null,
       entry.key_name || null,
@@ -122,15 +166,53 @@ function writeLog(entry) {
       entry.ip || null,
       entry.error || null,
       entry.detail ? String(entry.detail).slice(0, 2000) : null,
+      entry.usage_estimated ? 1 : 0,
     );
   } catch (err) {
     console.error('[log] 写入失败', err?.message);
   }
 }
 
+/* 落库的 URL 做脱敏：路径和错误摘要留着排查用，query 里的凭据类参数一律抹掉 */
+const SECRET_QUERY = /^(key|api_key|apikey|access_token|token|secret|password|sig|signature|key_id)$/i;
+
+export function sanitizeUrl(raw) {
+  try {
+    const url = new URL(String(raw));
+    for (const name of [...url.searchParams.keys()]) {
+      if (SECRET_QUERY.test(name)) url.searchParams.set(name, '***');
+    }
+    return url.toString();
+  } catch {
+    return String(raw || '');
+  }
+}
+
+/* 额度扣减：条件 UPDATE 保证「检查 + 累加」是一条原子语句，并发不会一起越过额度线 */
 function addUsage(key, total) {
   if (!key || !total) return;
-  q.run('UPDATE api_keys SET used_tokens = used_tokens + ?, last_used_at = ? WHERE id = ?', total, Date.now(), key.id);
+  try {
+    const res = q.run(
+      `UPDATE api_keys SET used_tokens = used_tokens + ?, last_used_at = ?
+        WHERE id = ? AND (quota_tokens = 0 OR used_tokens + ? <= quota_tokens)`,
+      total,
+      Date.now(),
+      key.id,
+      total,
+    );
+    const cached = key.__hash ? getCachedKey(key.__hash) : null;
+    if (cached) {
+      if (res.changes === 0 && Number(cached.quota_tokens) > 0) {
+        /* 这一笔已经超出额度、没记进去：把缓存打到额度上限，下一次直接 429，
+           而不是让调用方一直「成功」而账上永远不涨 */
+        cached.used_tokens = Number(cached.quota_tokens);
+      } else {
+        cached.used_tokens = Number(cached.used_tokens || 0) + total;
+      }
+    }
+  } catch (err) {
+    console.error('[usage] 累加失败', err?.message);
+  }
 }
 
 /* 从 SSE 文本里抠 usage */
@@ -182,8 +264,9 @@ export function registerGateway(router) {
     if (auth.error) return gatewayError(res, auth.error.status, auth.error.message, auth.error.code, 'auth_error');
 
     let raw;
+    const suffixForLimit = pathname.replace(/^\/+/, '').replace(/^v1\//, '');
     try {
-      raw = await readBody(req);
+      raw = await readBody(req, bodyLimitFor(suffixForLimit));
     } catch (err) {
       return gatewayError(res, 413, err.message, 'body_too_large');
     }
@@ -237,6 +320,16 @@ export function registerGateway(router) {
 
     const query = new URL(req.url, 'http://localhost').search;
     const url = resolveUrl(provider.base_url, suffix) + query;
+    const blocked = blockedHostReason(url);
+    if (blocked && !provider.allow_metadata) {
+      return gatewayError(
+        res,
+        403,
+        `已拦截指向 ${blocked} 的上游请求；确实要访问可在通道设置里显式放行`,
+        'upstream_blocked',
+        'invalid_request_error',
+      );
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), provider.timeout_ms || 120000);
     const wantStream = Boolean(payload.stream);
@@ -264,7 +357,7 @@ export function registerGateway(router) {
         latency_ms: Date.now() - started,
         ip: clientIp(req),
         error: message,
-        detail: url,
+        detail: sanitizeUrl(url),
       });
       return gatewayError(res, 502, message, aborted ? 'upstream_timeout' : 'upstream_unreachable');
     }
@@ -286,7 +379,7 @@ export function registerGateway(router) {
         latency_ms: Date.now() - started,
         ip: clientIp(req),
         error: text.slice(0, 500),
-        detail: url,
+        detail: sanitizeUrl(url),
       });
       res.writeHead(upstream.status, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
       return res.end(text);
@@ -295,7 +388,7 @@ export function registerGateway(router) {
     /* 非流式 JSON：解析 usage 并（可选）转存媒体 */
     if (!wantStream && contentType.includes('application/json')) {
       let text = await upstream.text();
-      let usage = { prompt: 0, completion: 0, total: 0 };
+      let usage = { prompt: 0, completion: 0, total: 0, estimated: true };
       try {
         const json = JSON.parse(text);
         if (json.usage) {
@@ -303,6 +396,7 @@ export function registerGateway(router) {
             prompt: Number(json.usage.prompt_tokens || json.usage.input_tokens || 0),
             completion: Number(json.usage.completion_tokens || json.usage.output_tokens || 0),
             total: Number(json.usage.total_tokens || 0),
+            estimated: false,
           };
           if (!usage.total) usage.total = usage.prompt + usage.completion;
         }
@@ -312,7 +406,7 @@ export function registerGateway(router) {
             const url = item.url || item.image_url?.url;
             if (url && /^https?:\/\//.test(url)) {
               try {
-                const stored = await transferUrl(oss, url, oss.prefix || 'gateway/');
+                const stored = await transferUrl(oss, url, oss.prefix || 'gateway/', 8000);
                 if (item.url) item.url = stored;
                 if (item.image_url?.url) item.image_url.url = stored;
               } catch (err) {
@@ -338,7 +432,8 @@ export function registerGateway(router) {
         completion_tokens: usage.completion,
         total_tokens: usage.total,
         ip: clientIp(req),
-        detail: url,
+        usage_estimated: usage.estimated,
+        detail: sanitizeUrl(url),
       });
       addUsage(auth.key, usage.total || 1);
       res.writeHead(upstream.status, {
@@ -358,15 +453,27 @@ export function registerGateway(router) {
     const decoder = new TextDecoder();
     let tail = '';
     let total = 0;
+    let closed = false;
+    let ended = false;
     const body = Readable.fromWeb(upstream.body);
+    /* 背压：客户端读得慢就暂停上游，drain 了再续，别把整段回答堆在进程内存里 */
     body.on('data', (chunk) => {
+      if (closed) return;
       total += chunk.length;
       const text = decoder.decode(chunk, { stream: true });
       tail = (tail + text).slice(-8192);
-      res.write(chunk);
+      if (!res.write(chunk)) {
+        body.pause();
+        res.once('drain', () => {
+          if (!closed) body.resume();
+        });
+      }
     });
     body.on('end', () => {
-      const usage = scanUsage(tail) || { prompt: 0, completion: 0, total: 0 };
+      ended = true;
+      if (closed) return;
+      const scanned = scanUsage(tail);
+      const usage = scanned ? { ...scanned, estimated: false } : { prompt: 0, completion: 0, total: 0, estimated: true };
       writeLog({
         key_id: auth.key.id,
         key_name: auth.key.name,
@@ -380,16 +487,42 @@ export function registerGateway(router) {
         completion_tokens: usage.completion,
         total_tokens: usage.total,
         ip: clientIp(req),
-        detail: url,
+        usage_estimated: usage.estimated,
+        detail: sanitizeUrl(url),
       });
       addUsage(auth.key, usage.total || 1);
       res.end();
     });
     body.on('error', (err) => {
       console.error('[stream] 中断', err?.message);
-      res.end();
+      if (!closed) res.end();
     });
-    req.on('close', () => body.destroy());
+    /* 客户端断开：停上游、清监听，别留半开流 */
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      body.removeAllListeners('data');
+      body.destroy();
+      /* 已经读到内容但没读完就断开，也记一条，便于排查「回答突然断了」 */
+      if (!ended && total > 0) {
+        writeLog({
+          key_id: auth.key.id,
+          key_name: auth.key.name,
+          provider_id: provider.id,
+          provider_name: provider.provider_name,
+          model: model.alias,
+          kind: model.kind,
+          status: 499,
+          latency_ms: Date.now() - started,
+          total_tokens: 0,
+          ip: clientIp(req),
+          error: '客户端提前断开',
+          detail: sanitizeUrl(url),
+        });
+      }
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   };
 
   router.post('/v1/chat/completions', (req, res) => proxy(req, res, 'chat/completions'));

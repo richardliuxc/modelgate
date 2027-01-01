@@ -2,13 +2,19 @@ import { api, icon, esc, fmtNum, fmtInt, fmtMs, timeAgo, KIND_LABEL, KIND_ICON }
 
 export default async function render(el, ctx) {
   const data = await api('/admin/api/overview');
-  const { today, yesterday, series, providers, counts, recent } = data;
+  const { today, yesterday, series, providers, counts, recent, cost } = data;
 
   const successRate = today.requests ? Math.round((today.success / today.requests) * 1000) / 10 : null;
   const reqDelta = yesterday.requests ? ((today.requests - yesterday.requests) / yesterday.requests) * 100 : null;
   const tokenDelta = yesterday.tokens ? ((today.tokens - yesterday.tokens) / yesterday.tokens) * 100 : null;
 
   const maxReq = Math.max(1, ...series.map((s) => s.requests));
+  /* 自用小流量下花钱很少，两位小数会全变 0.00，少于 1 元时多给一位 */
+  const money = (v) => {
+    const n = Number(v || 0);
+    if (!n) return '0.00';
+    return n < 1 ? n.toFixed(3) : n.toFixed(2);
+  };
 
   el.innerHTML = `
   <div class="grid grid-4" style="margin-bottom:16px">
@@ -75,6 +81,13 @@ export default async function render(el, ctx) {
           <div style="flex:1"><div class="small muted">上游通道</div><div style="font-size:20px;font-weight:640" class="tnum">${counts.providers}</div></div>
           <div style="flex:1"><div class="small muted">在暴露模型</div><div style="font-size:20px;font-weight:640" class="tnum">${counts.models}</div></div>
           <div style="flex:1"><div class="small muted">有效密钥</div><div style="font-size:20px;font-weight:640" class="tnum">${counts.keys}</div></div>
+        </div>
+        <div class="divider"></div>
+        <div class="row" style="gap:10px;align-items:baseline">
+          <div><div class="small muted">今日成本</div><div style="font-size:20px;font-weight:640" class="tnum">¥${money(cost?.today)}</div></div>
+          <div><div class="small muted">近 7 日</div><div style="font-size:20px;font-weight:640" class="tnum">¥${money(cost?.week)}</div></div>
+          <span class="spacer"></span>
+          <span class="small muted">按当前模型单价估算</span>
         </div>
         <div class="divider"></div>
         <div style="display:flex;flex-direction:column;gap:9px">

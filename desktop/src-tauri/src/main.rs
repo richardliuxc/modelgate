@@ -8,7 +8,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{File, OpenOptions};
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -23,10 +24,20 @@ struct GatewayState {
     port: Mutex<u16>,
     data_dir: PathBuf,
     gateway_dir: PathBuf,
+    /// true = 网关是别的进程起的（命令行版或另一个实例），桌面壳只负责显示，不负责重启
+    attached: bool,
 }
 
 /// 数据目录沿用「ModelGate」这个名字，和早期版本保持同一路径，升级不会丢配置
+///
+/// 例外：MODELGATE_DATA_DIR 指定了另一个目录时以它为准（多份配置/联调时用），
+/// 不指定就还是系统应用数据目录。
 fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("MODELGATE_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
@@ -61,6 +72,39 @@ fn pick_port() -> u16 {
 
 fn is_listening(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+/// 直接问一句 /admin/api/ping，确认这个端口上是不是我们的网关
+fn probe_ping(port: u16) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().ok()?,
+        Duration::from_millis(600),
+    )
+    .ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
+    let req = format!("GET /admin/api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.take(8192).read_to_end(&mut buf);
+    let body = String::from_utf8_lossy(&buf).to_string();
+    if body.contains("\"app\":\"modelgate\"") {
+        Some(body)
+    } else {
+        None
+    }
+}
+
+/// 找一个已经在跑的、数据目录对得上的网关（桌面版被再次拉起时直接附着，不再开第二个）
+fn find_running(data_dir: &Path) -> Option<u16> {
+    let want = data_dir.to_string_lossy().to_string();
+    for port in 8812..8860u16 {
+        if let Some(body) = probe_ping(port) {
+            if body.contains(&want) {
+                return Some(port);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_gateway_dir(app: &tauri::AppHandle) -> PathBuf {
@@ -111,6 +155,13 @@ fn spawn_gateway(state: &GatewayState) -> Result<Child, String> {
         .env("HOST", "127.0.0.1")
         .env("GATEWAY_DATA_DIR", &state.data_dir)
         .env("MODELGATE_DESKTOP", "1")
+        /* 把自己（ModelGate.app/Contents/MacOS/ModelGate）告诉网关，开机自启要指向它 */
+        .env(
+            "MODELGATE_APP_EXE",
+            std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
@@ -178,8 +229,105 @@ fn copy_text(text: &str) {
     }
 }
 
+const TRAY_ID: &str = "modelgate-tray";
+
+/// 菜单栏状态：正常是单色 M（模板图标，随明暗反色），网关掉了换成红底 M + 说明
+fn set_tray_health(app: &tauri::AppHandle, healthy: bool, note: &str) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
+    let bytes: &[u8] = if healthy {
+        include_bytes!("../icons/tray.png")
+    } else {
+        include_bytes!("../icons/tray-alert.png")
+    };
+    if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
+        if healthy {
+            let _ = tray.set_icon_templated(Some(img));
+        } else {
+            #[allow(deprecated)]
+            let _ = tray.set_icon_as_template(false);
+            let _ = tray.set_icon(Some(img));
+        }
+    }
+    let _ = tray.set_tooltip(Some(note));
+}
+
+/// 桌面壳看护：内嵌网关意外退出时自动重拉，菜单栏同时标红；恢复后图标与提示都回归
+fn start_watchdog(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut failures = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            let state = app.state::<GatewayState>();
+            let port = *state.port.lock().unwrap();
+
+            if state.attached {
+                if probe_ping(port).is_some() {
+                    if failures > 0 {
+                        failures = 0;
+                        set_tray_health(&app, true, "ModelGate · 模型网关");
+                    }
+                } else {
+                    failures += 1;
+                    set_tray_health(&app, false, "ModelGate · 已附着的网关已退出，请从菜单栏重启");
+                }
+                if failures >= 3 {
+                    failures = 0;
+                }
+                continue;
+            }
+
+            let exited = {
+                let mut guard = state.child.lock().unwrap();
+                match guard.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                    None => true,
+                }
+            };
+            if !exited {
+                if failures > 0 {
+                    failures = 0;
+                    set_tray_health(&app, true, "ModelGate · 模型网关");
+                }
+                continue;
+            }
+
+            failures += 1;
+            set_tray_health(&app, false, &format!("ModelGate · 网关已断开，正在第 {failures} 次自动恢复"));
+            {
+                let mut guard = state.child.lock().unwrap();
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.kill();
+                    let _ = dead.wait();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            match spawn_gateway(&state) {
+                Ok(child) => {
+                    *state.child.lock().unwrap() = Some(child);
+                    if wait_ready(port, Duration::from_secs(20)) {
+                        failures = 0;
+                        set_tray_health(&app, true, "ModelGate · 模型网关");
+                        let _ = app.get_webview_window("main").and_then(|win| {
+                            win.navigate(format!("http://127.0.0.1:{port}/").parse().unwrap()).ok()
+                        });
+                    }
+                }
+                Err(err) => eprintln!("[modelgate] 自动恢复失败：{err}"),
+            }
+        }
+    });
+}
+
 fn restart_gateway(app: &tauri::AppHandle) {
     let state = app.state::<GatewayState>();
+    if state.attached {
+        /* 附着模式下不碰别人的进程，只把窗口指回去 */
+        let port = *state.port.lock().unwrap();
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.navigate(format!("http://127.0.0.1:{port}/").parse().unwrap());
+        }
+        return;
+    }
     {
         let mut guard = state.child.lock().unwrap();
         if let Some(mut child) = guard.take() {
@@ -211,13 +359,16 @@ fn main() {
             let data_dir = data_dir();
             std::fs::create_dir_all(&data_dir).ok();
             let gateway_dir = resolve_gateway_dir(&handle);
-            let port = pick_port();
+            let running = find_running(&data_dir);
+            let attached = running.is_some();
+            let port = running.unwrap_or_else(pick_port);
 
             let state = GatewayState {
                 child: Mutex::new(None),
                 port: Mutex::new(port),
                 data_dir: data_dir.clone(),
                 gateway_dir,
+                attached,
             };
 
             /* 先开一个空白窗口，网关就绪后再跳转到控制台，避免用户看到一大片连接失败页 */
@@ -245,11 +396,16 @@ fn main() {
                 }
             });
 
-            match spawn_gateway(&state) {
-                Ok(child) => *state.child.lock().unwrap() = Some(child),
-                Err(err) => eprintln!("[modelgate] {err}"),
+            if attached {
+                println!("[modelgate] 检测到已有网关在 127.0.0.1:{port}，直接附着，不再起第二个进程");
+            } else {
+                match spawn_gateway(&state) {
+                    Ok(child) => *state.child.lock().unwrap() = Some(child),
+                    Err(err) => eprintln!("[modelgate] {err}"),
+                }
             }
             app.manage(state);
+            start_watchdog(handle.clone());
 
             /* 托盘菜单 */
             let open_item = MenuItem::with_id(app, "open", "打开控制台", true, None::<&str>)?;
@@ -267,7 +423,7 @@ fn main() {
 
             /* 菜单栏图标单独一份：透明底 + 单色 M，模板图标才会随明暗主题自动反色 */
             let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
-            let tray = TrayIconBuilder::with_id("modelgate-tray")
+            let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon)
                 .icon_as_template(true)
                 .tooltip("ModelGate · 模型网关")
@@ -314,13 +470,17 @@ fn main() {
             /* 后台等网关起来，再导航 + 显示窗口 */
             let window_for_thread = window.clone();
             let app_for_thread = handle.clone();
+            /* 开机自启走 --background：网关照常起、窗口留在后台，只有菜单栏图标 */
+            let background = std::env::args().any(|arg| arg == "--background");
             std::thread::spawn(move || {
                 if wait_ready(port, Duration::from_secs(30)) {
                     let url = format!("http://127.0.0.1:{port}/");
                     if let Ok(parsed) = url.parse() {
                         let _ = window_for_thread.navigate(parsed);
                     }
-                    show_console(&window_for_thread);
+                    if !background {
+                        show_console(&window_for_thread);
+                    }
                     /* 窗口标题带上实时端口，方便用户复制 */
                     let _ = window_for_thread.set_title(&format!("ModelGate · 127.0.0.1:{port}"));
                 } else {

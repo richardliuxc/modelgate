@@ -206,6 +206,7 @@ function openEditor(provider, ctx, preset = null) {
     timeout_ms: 120000,
     enabled: 1,
     note: '',
+    allow_metadata: 0,
   };
   drawer({
     title: isEdit ? '编辑通道' : '添加上游通道',
@@ -291,6 +292,15 @@ function openEditor(provider, ctx, preset = null) {
           <label>备注</label>
           <input class="input" name="note" placeholder="选填，比如套餐、用途、负责人" value="${esc(p.note)}" />
         </div>
+        <div class="field full">
+          <label class="row" style="gap:8px;align-items:flex-start;cursor:pointer">
+            <input type="checkbox" name="allow_metadata" ${p.allow_metadata ? 'checked' : ''} style="margin-top:3px" />
+            <span>
+              <span style="font-weight:550">允许这个通道访问云元数据 / 保留地址</span>
+              <span class="small muted" style="display:block;line-height:1.6">默认关闭。网关默认会拦掉 169.254.0.0/16、0.0.0.0/8 这类地址（云厂商凭据服务就在里面）；本机与局域网地址不受影响。</span>
+            </span>
+          </label>
+        </div>
       </div>`,
     foot: `<span class="left">${isEdit ? '保存后立即生效' : '保存后建议先「测试连通」，再「拉取模型」'}</span>
            <button class="btn" data-close>取消</button>
@@ -345,6 +355,7 @@ function openEditor(provider, ctx, preset = null) {
           timeout_ms: Number(panel.querySelector('[name=timeout_ms]').value) || 120000,
           enabled: panel.querySelector('[name=enabled]').checked,
           note: panel.querySelector('[name=note]').value.trim(),
+          allow_metadata: panel.querySelector('[name=allow_metadata]').checked,
         };
         if (isEdit && panel.querySelector('[name=balance_amount]')) {
           body.balance_amount = panel.querySelector('[name=balance_amount]').value.trim();

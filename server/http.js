@@ -24,16 +24,22 @@ export function readBody(req, limit = 32 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let overflow = false;
     req.on('data', (c) => {
+      if (overflow) return;
       size += c.length;
       if (size > limit) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+        /* 超限不硬砸连接：先把已收到的丢掉，让上层回一个 413，客户端才看得懂发生了什么 */
+        overflow = true;
+        chunks.length = 0;
+        reject(Object.assign(new Error(`请求体超过 ${Math.round(limit / 1024 / 1024)}MB 上限`), { status: 413 }));
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('end', () => {
+      if (!overflow) resolve(Buffer.concat(chunks));
+    });
     req.on('error', reject);
   });
 }
@@ -60,8 +66,18 @@ export function parseCookies(req) {
   return out;
 }
 
+/* 反向代理在本机（frp / nginx 跑在 127.0.0.1）时才信 X-Forwarded-For，
+   否则外网客户端随手编一个就能伪造来源 IP；显式 MODELGATE_TRUST_PROXY=1 也可放开 */
+const TRUST_PROXY = process.env.MODELGATE_TRUST_PROXY === '1';
+const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
+
 export function clientIp(req) {
-  return (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '';
+  const direct = req.socket?.remoteAddress || '';
+  if (TRUST_PROXY || LOOPBACK.test(direct)) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (forwarded) return forwarded;
+  }
+  return direct;
 }
 
 const MIME = {

@@ -121,8 +121,9 @@ export async function putObject(oss, key, buffer, contentType = 'application/oct
 }
 
 /** 把上游返回的媒体 URL 抓下来转存 OSS，返回新的外链 */
-export async function transferUrl(oss, url, prefix = 'gateway/') {
-  const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+export async function transferUrl(oss, url, prefix = 'gateway/', timeoutMs = 15000) {
+  /* 转存是「顺手做」的事，不能拖住调用方：给一个短超时，失败就退回上游直链 */
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`下载媒体失败：${res.status}`);
   const type = res.headers.get('content-type') || 'application/octet-stream';
   const ext = pickExt(type, url);

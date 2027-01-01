@@ -1,4 +1,4 @@
-import { api, icon, esc, toast, copyText } from '../core.js';
+import { api, icon, esc, toast, copyText, confirmDialog, promptDialog } from '../core.js';
 
 const KEEP = '__KEEP__';
 
@@ -9,6 +9,7 @@ export default async function render(el, ctx) {
   const retention = data.retention || data.default_retention || { days: 30, rows: 100000 };
   const storage = data.storage || { dir: 'data/', log_rows: 0 };
   const update = data.update || { check: true };
+  const autostart = data.autostart || { supported: false, enabled: false, note: '当前环境不支持。' };
 
   el.innerHTML = `
   <div class="settings-stack">
@@ -30,6 +31,23 @@ export default async function render(el, ctx) {
           <button class="btn primary" id="save-gw">保存</button>
           <span class="small muted">调用地址：<span class="mono" id="gw-preview">${esc((data.gateway.public_base || location.origin).replace(/\/+$/, ''))}/v1</span></span>
         </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>开机自启动</h2><span class="sub">登录后自动起网关，安静驻在菜单栏</span></div>
+      <div class="card-body" style="display:flex;flex-direction:column;gap:12px">
+        <label class="switch">
+          <input type="checkbox" id="auto-start" ${autostart.enabled ? 'checked' : ''} ${autostart.supported ? '' : 'disabled'} />
+          <span class="track"></span>
+          <span class="label">登录时自动启动 ModelGate（不弹窗口，只有菜单栏图标）</span>
+        </label>
+        <div class="small muted" id="auto-hint">${esc(autostart.note || '')}</div>
+        ${
+          autostart.supported && autostart.location
+            ? `<div class="settings-note">系统里的自启项：<span class="mono">${esc(autostart.location)}</span></div>`
+            : ''
+        }
       </div>
     </div>
 
@@ -118,7 +136,7 @@ export default async function render(el, ctx) {
             <div style="color:var(--text)">导入备份：点这里选择 zip，或把文件拖进这个框</div>
             <div class="settings-note" style="margin-top:4px">导入后需要在绿色提示里点「重启网关」才会生效，当前数据会保留一份副本。</div>
           </div>
-          <input type="file" accept=".zip" id="backup-file" style="display:none" />
+          <input type="file" accept=".zip,.enc" id="backup-file" style="display:none" />
         </div>
         <div id="backup-result" class="small muted"></div>
       </div>
@@ -214,23 +232,69 @@ export default async function render(el, ctx) {
     }
   });
 
+  /* 开机自启动：开关直接写系统自启项，失败就回滚并把原因贴出来 */
+  const autoSwitch = document.getElementById('auto-start');
+  const autoHint = document.getElementById('auto-hint');
+  autoSwitch?.addEventListener('change', async () => {
+    const want = autoSwitch.checked;
+    autoSwitch.disabled = true;
+    try {
+      const res = await api('/admin/api/autostart', { method: 'POST', body: { enabled: want } });
+      const next = res.autostart || {};
+      autoSwitch.checked = Boolean(next.enabled);
+      if (autoHint) autoHint.textContent = next.note || '';
+      toast(next.enabled ? '已开启开机自启动' : '已关闭开机自启动');
+    } catch (err) {
+      autoSwitch.checked = !want;
+      toast(err.message, 'err');
+    } finally {
+      autoSwitch.disabled = false;
+    }
+  });
+
   /* 备份与恢复 */
   document.getElementById('backup-export').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
+    /* 备份里有 .secret，等于把上游 Key 的钥匙一起带出去，先讲清楚再让用户决定 */
+    const sure = await confirmDialog({
+      title: '导出备份',
+      message: '备份包里除了配置和日志，还包含上游密钥的主密钥（.secret）。文件一旦外流，上游 Key 就能被解开。请只放在自己可控的位置。',
+      confirmText: '明白了，继续导出',
+    });
+    if (!sure) return;
+    const password = await promptDialog({
+      title: '给备份设个口令（可留空）',
+      message: '设了口令就导出加密包（.zip.enc），以后导入要输同一个口令；留空则导出普通 .zip。口令不会被保存，忘了就打不开。',
+      label: '备份口令',
+      placeholder: '留空 = 不加密',
+      confirmText: '导出',
+      type: 'password',
+    });
+    if (password === null) return;
+    if (password && password.length < 6) {
+      toast('口令太短，至少 6 位', 'err');
+      return;
+    }
     btn.disabled = true;
     btn.innerHTML = `${icon('refresh')}打包中…`;
     try {
-      const res = await fetch('/admin/api/backup', { credentials: 'include' });
+      const res = await fetch('/admin/api/backup', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: password || '' }),
+      });
       if (!res.ok) throw new Error(`导出失败（${res.status}）`);
       const blob = await res.blob();
+      const encrypted = res.headers.get('X-Backup-Encrypted') === '1';
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `modelgate-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+      a.download = `modelgate-backup-${new Date().toISOString().slice(0, 10)}.zip${encrypted ? '.enc' : ''}`;
       a.click();
       URL.revokeObjectURL(url);
       document.getElementById('backup-when').textContent = new Date().toLocaleTimeString();
-      toast('备份已导出');
+      toast(encrypted ? '加密备份已导出（.zip.enc）' : '备份已导出');
     } catch (err) {
       toast(err.message, 'err');
     } finally {
@@ -244,13 +308,32 @@ export default async function render(el, ctx) {
   const resultBox = document.getElementById('backup-result');
   const doImport = async (file) => {
     if (!file) return;
-    if (!/\.zip$/i.test(file.name)) return toast('请选择 .zip 备份文件', 'err');
+    if (!/\.(zip|enc)$/i.test(file.name)) return toast('请选择 .zip 或 .zip.enc 备份文件', 'err');
     resultBox.innerHTML = `<span class="muted">正在上传 ${esc(file.name)}（${(file.size / 1024).toFixed(0)} KB）…</span>`;
     try {
+      let password = '';
+      if (/\.enc$/i.test(file.name)) {
+        const input = await promptDialog({
+          title: '这个备份是加密的',
+          message: '输入导出时设置的口令才能还原。口令不保存，输错会直接报错。',
+          label: '备份口令',
+          placeholder: '导出时设置的口令',
+          confirmText: '开始导入',
+          type: 'password',
+        });
+        if (input === null) {
+          resultBox.innerHTML = '<span class="small muted">已取消导入</span>';
+          return;
+        }
+        password = input;
+      }
       const res = await fetch('/admin/api/backup/import', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          ...(password ? { 'X-Backup-Password': btoa(unescape(encodeURIComponent(password))) } : {}),
+        },
         body: file,
       });
       const data = await res.json();

@@ -50,7 +50,7 @@ export default async function render(el, ctx) {
           <td class="small muted">${esc(l.key_name || '—')}</td>
           <td><span class="tag ${l.status >= 200 && l.status < 300 ? 'green' : 'red'}">${l.status || '—'}</span></td>
           <td class="num muted">${fmtMs(l.latency_ms)}</td>
-          <td class="num">${fmtInt(l.total_tokens)}</td>
+          <td class="num">${fmtInt(l.total_tokens)}${l.usage_estimated ? ' <span class="tag">估</span>' : ''}</td>
           <td class="cell-ico"><span>${icon('external')}</span></td>
         </tr>`,
         )
@@ -104,7 +104,9 @@ function showDetail(l) {
         <div class="k">密钥</div><div class="v">${esc(l.key_name || '—')}</div>
         <div class="k">状态码</div><div class="v"><span class="tag ${l.status >= 200 && l.status < 300 ? 'green' : 'red'}">${l.status}</span></div>
         <div class="k">耗时</div><div class="v">${fmtMs(l.latency_ms)}</div>
-        <div class="k">Token</div><div class="v">输入 ${fmtInt(l.prompt_tokens)} · 输出 ${fmtInt(l.completion_tokens)} · 合计 ${fmtInt(l.total_tokens)}</div>
+        <div class="k">Token</div><div class="v">输入 ${fmtInt(l.prompt_tokens)} · 输出 ${fmtInt(l.completion_tokens)} · 合计 ${fmtInt(l.total_tokens)}${
+          l.usage_estimated ? '<span class="small muted">（上游没回 usage，按估算记）</span>' : ''
+        }</div>
         <div class="k">来源 IP</div><div class="v mono">${esc(l.ip || '—')}</div>
         <div class="k">上游地址</div><div class="v mono small">${esc(l.detail || '—')}</div>
       </div>

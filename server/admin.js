@@ -3,8 +3,11 @@ import { encrypt, decrypt, verifyPassword, hashPassword, signSession, verifySess
 import { readJson, readBody, ok, fail, parseCookies, clientIp, dayStart, localDate } from './http.js';
 import { testOss } from './oss.js';
 import { buildBackup, stageImport, dataDirInfo } from './backup.js';
+import { decryptBackup, encryptBackup } from './backup-crypt.js';
 import { fetchBalance } from './balance.js';
 import { checkForUpdate } from './update.js';
+import { autostartStatus, setAutostart } from './autostart.js';
+import { clearKeyCache } from './key-cache.js';
 import { VERSION } from './config.js';
 import { spawn } from 'node:child_process';
 import { suggestKind, suggestKinds, MODEL_KINDS } from './model-kind.js';
@@ -221,6 +224,24 @@ export function registerAdmin(router) {
       const count = q.get('SELECT COUNT(*) AS c FROM models WHERE provider_id = ?', p.id)?.c || 0;
       return publicProvider(p, count);
     });
+    /* 成本按「日志里的 token × 模型当前单价」现算，不落表：调价后历史会自动跟着变，
+       所以界面必须写明这是估算值。 */
+    const costRow = (from) =>
+      q.get(
+        `SELECT SUM((l.prompt_tokens * COALESCE(m.input_price, 0) + l.completion_tokens * COALESCE(m.output_price, 0)) / 1000000.0) AS cost
+           FROM logs l
+           LEFT JOIN models m ON m.id = (SELECT id FROM models WHERE alias = l.model OR upstream_name = l.model LIMIT 1)
+          WHERE l.ts >= ?`,
+        from,
+      )?.cost || 0;
+    const cost = {
+      today: Math.round(costRow(today) * 10000) / 10000,
+      week: Math.round(costRow(today - 6 * 86_400_000) * 10000) / 10000,
+      currency: 'CNY',
+      estimated: true,
+      note: '按当前模型单价估算',
+    };
+
     const keysCount = q.get('SELECT COUNT(*) AS c FROM api_keys WHERE enabled = 1')?.c || 0;
     const modelsCount = q.get('SELECT COUNT(*) AS c FROM models WHERE enabled = 1')?.c || 0;
     const recent = q.all('SELECT * FROM logs ORDER BY ts DESC LIMIT 8');
@@ -236,6 +257,7 @@ export function registerAdmin(router) {
       series,
       providers,
       counts: { providers: providers.length, models: modelsCount, keys: keysCount },
+      cost,
       recent,
     });
   });
@@ -261,8 +283,8 @@ export function registerAdmin(router) {
     const id = shortId('p_');
     const ts = Date.now();
     q.run(
-      `INSERT INTO providers (id, name, kind, base_url, api_key_enc, auth_style, auth_header, extra_headers, timeout_ms, enabled, note, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO providers (id, name, kind, base_url, api_key_enc, auth_style, auth_header, extra_headers, timeout_ms, enabled, note, allow_metadata, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       name,
       body.kind,
@@ -274,6 +296,7 @@ export function registerAdmin(router) {
       Number(body.timeout_ms) || 120000,
       body.enabled === false ? 0 : 1,
       String(body.note || ''),
+      body.allow_metadata ? 1 : 0,
       ts,
       ts,
     );
@@ -308,6 +331,7 @@ export function registerAdmin(router) {
       assign('kind', String(body.kind));
     }
     if (body.note !== undefined) assign('note', String(body.note));
+    if (body.allow_metadata !== undefined) assign('allow_metadata', body.allow_metadata ? 1 : 0);
     if (body.base_url !== undefined || (body.api_key !== undefined && body.api_key !== '')) {
       /* 换了地址或 Key，之前的「查不了余额」结论作废，界面把「查余额」按钮放回来 */
       assign('balance_unsupported', 0);
@@ -587,6 +611,7 @@ export function registerAdmin(router) {
       JSON.stringify(Array.isArray(body.allowed) ? body.allowed : []),
       Date.now(),
     );
+    clearKeyCache();
     return ok(res, { id, key });
   });
 
@@ -614,6 +639,7 @@ export function registerAdmin(router) {
     if (body.reset_usage) assign('used_tokens', 0);
     if (!fields.length) return ok(res);
     q.run(`UPDATE api_keys SET ${fields.join(', ')} WHERE id = ?`, ...values, req.params.id);
+    clearKeyCache();
     return ok(res);
   });
 
@@ -627,6 +653,7 @@ export function registerAdmin(router) {
   router.delete('/admin/api/keys/:id', (req, res) => {
     if (!requireAdmin(req, res)) return;
     q.run('DELETE FROM api_keys WHERE id = ?', req.params.id);
+    clearKeyCache();
     return ok(res);
   });
 
@@ -705,7 +732,39 @@ export function registerAdmin(router) {
     }, 300);
   });
 
-  /* 备份与恢复 */
+  /* 备份与恢复：口令可选，给了就出 .zip.enc，不给还是普通 .zip */
+  router.post('/admin/api/backup', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    let body = {};
+    try {
+      body = await readJson(req);
+    } catch {
+      body = {};
+    }
+    const password = String(body.password || '');
+    const { filename, buffer, manifest } = buildBackup();
+    if (!password) {
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Length': buffer.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(buffer);
+    }
+    const sealed = encryptBackup(buffer, password);
+    const encName = `${filename}.enc`;
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${encName}"`,
+      'Content-Length': sealed.length,
+      'Cache-Control': 'no-store',
+      'X-Backup-Encrypted': '1',
+    });
+    console.log(`[admin] 导出加密备份 ${encName}（v${manifest.version}）`);
+    res.end(sealed);
+  });
+
   router.get('/admin/api/backup', (req, res) => {
     if (!requireAdmin(req, res)) return;
     const { filename, buffer } = buildBackup();
@@ -726,9 +785,20 @@ export function registerAdmin(router) {
     } catch (err) {
       return fail(res, 413, err.message || '文件过大');
     }
+    /* 加密备份的口令走请求头（base64），避免出现在 URL 与访问日志里 */
+    let password = '';
+    const rawPw = String(req.headers['x-backup-password'] || '');
+    if (rawPw) {
+      try {
+        password = Buffer.from(rawPw, 'base64').toString('utf8');
+      } catch {
+        password = '';
+      }
+    }
     try {
-      const result = stageImport(buf);
-      return ok(res, { ...result, needs_restart: true });
+      const plain = decryptBackup(buf, password);
+      const result = stageImport(plain);
+      return ok(res, { ...result, needs_restart: true, decrypted: plain !== buf });
     } catch (err) {
       return fail(res, err.status || 400, err.message || '导入失败');
     }
@@ -756,8 +826,20 @@ export function registerAdmin(router) {
       default_retention: DEFAULT_RETENTION,
       storage: { ...dataDirInfo(), log_rows: q.get('SELECT COUNT(*) AS c FROM logs')?.c || 0 },
       update: { check: getSetting('update_check', true) !== false },
+      autostart: autostartStatus(),
       version: VERSION,
     });
+  });
+
+  /* 开机自启动：开关直接落到系统的自启项上，状态也直接读系统 */
+  router.post('/admin/api/autostart', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req);
+    try {
+      return ok(res, { autostart: setAutostart(Boolean(body.enabled)) });
+    } catch (err) {
+      return fail(res, 400, err.message);
+    }
   });
 
   router.put('/admin/api/settings', async (req, res) => {

@@ -313,6 +313,16 @@ tr:hover .cell-ico span { background: rgba(255, 255, 255, 0.06); color: var(--te
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: none; }
 }
+.update-bar.danger {
+  border-color: rgba(226, 88, 78, 0.42);
+  background: linear-gradient(90deg, rgba(226, 88, 78, 0.16), rgba(226, 88, 78, 0.05));
+  color: var(--text-1);
+  align-items: flex-start;
+}
+.update-bar.danger svg { color: var(--danger); flex: none; margin-top: 1px; }
+.update-bar.danger b { display: block; font-size: 13px; font-weight: 620; margin-bottom: 2px; }
+.update-bar.danger .small { color: var(--text-2); line-height: 1.6; }
+
 .update-dot {
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--accent-2); box-shadow: 0 0 0 4px rgba(232, 165, 92, 0.16);
@@ -761,6 +771,29 @@ table.data tr.picked td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 .pick-tools .ico { display: flex; color: var(--text-3); }
 .pick-tools .input { height: 30px; flex: 1; min-width: 0; }
 .pick-count { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+
+/* 类型多选标签 + 上游筛选 + 隐藏已停用 */
+.pick-filters {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 7px 10px; border-bottom: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.012);
+}
+.pick-kinds { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pk {
+  display: inline-flex; align-items: center; gap: 4px; height: 25px;
+  padding: 0 9px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent;
+  color: var(--text-3); font-size: 12px;
+}
+.pk:hover { color: var(--text-2); border-color: var(--line-strong); }
+.pk i { font-style: normal; font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.pk.on { background: var(--accent-soft); border-color: rgba(242, 169, 59, 0.32); color: var(--accent-2); }
+.pk.on i { color: var(--accent-2); opacity: 0.8; }
+.pk-toggle { margin-left: 2px; }
+.pk-toggle.on { background: rgba(214, 128, 96, 0.12); border-color: rgba(214, 128, 96, 0.35); color: #d98a6c; }
+.pick-upstream { height: 25px; font-size: 12px; padding: 0 6px; max-width: 150px; }
+.pick-count-btn { white-space: nowrap; }
+.pick-count-btn.on { background: var(--accent-soft); border-color: rgba(242, 169, 59, 0.32); color: var(--accent-2); }
 .pick-box .pick-list { max-height: 260px; overflow: auto; border: 0; border-radius: 0; }
 /* display:flex / block 会盖掉 hidden 属性，搜索过滤必须显式声明 */
 .pick-box .pick-row[hidden], .pick-box .pick-group[hidden], .pick-box .pick-empty[hidden] { display: none !important; }

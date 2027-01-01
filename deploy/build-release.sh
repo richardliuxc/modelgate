@@ -10,6 +10,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(node -p "require('${ROOT}/package.json').version")"
+# 桌面端 Tauri 配置里的版本号也要跟着走，否则 App「关于」和包内版本会脱节
+node -e "const fs=require('node:fs');const p='${ROOT}/desktop/src-tauri/tauri.conf.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));if(j.version!=='${VERSION}'){j.version='${VERSION}';fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');}" || true
 NODE_VERSION="${NODE_VERSION:-v26.13.1}"
 OUT="$ROOT/build/release"
 mkdir -p "$OUT"

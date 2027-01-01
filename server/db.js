@@ -1,10 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
 import { DB_FILE } from './config.js';
 import { hashPassword } from './crypto.js';
 
 export const db = new DatabaseSync(DB_FILE);
 
 db.exec('PRAGMA journal_mode = WAL;');
+/* 并发写撞上 WAL 单写者时先等一下，不要直接把 SQLITE_BUSY 抛给调用方 */
+db.exec('PRAGMA busy_timeout = 3000;');
 db.exec('PRAGMA foreign_keys = ON;');
 
 db.exec(`
@@ -86,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
 
 /* ---------- 版本化迁移：新用户建库即最新，老用户按 version 逐步升级 ---------- */
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 6;
 
 function tableColumns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -97,8 +101,31 @@ function addColumnIfMissing(table, column, definition) {
   db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
+/* 迁移前先留一份快照：改表是最容易踩的一次，出事能原地回退 */
+function snapshotBeforeMigrate(fromVersion) {
+  try {
+    const dir = path.join(path.dirname(DB_FILE), 'migrations');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const target = path.join(dir, `gateway.v${fromVersion}.${stamp}.db`);
+    /* VACUUM INTO 拿到的是包含 WAL 的一致快照，比直接拷 .db 文件安全 */
+    db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+    /* 只留最近 5 份，别把磁盘塞满 */
+    const olds = fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(`gateway.v${fromVersion}.`) && f.endsWith('.db'))
+      .sort();
+    for (const f of olds.slice(0, Math.max(0, olds.length - 5))) fs.rmSync(path.join(dir, f), { force: true });
+    console.log(`[migrate] 迁移前快照：${target}`);
+  } catch (err) {
+    /* 快照失败不阻断迁移，但要留痕 */
+    console.error('[migrate] 迁移前快照失败', err?.message || err);
+  }
+}
+
 function migrate() {
   const current = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
+  if (current > 0 && current < SCHEMA_VERSION) snapshotBeforeMigrate(current);
 
   /* v1：上面那段 CREATE TABLE IF NOT EXISTS 已经把基础表建好，老库也天然满足 */
   if (current < 1) {
@@ -124,6 +151,18 @@ function migrate() {
   if (current < 4) {
     addColumnIfMissing('models', 'kind_confidence', "TEXT NOT NULL DEFAULT 'high'");
     db.exec('PRAGMA user_version = 4');
+  }
+
+  /* v5：用量是上游回的、还是流式没抠到 usage 后估算的，分开记账，避免看数时误判 */
+  if (current < 5) {
+    addColumnIfMissing('logs', 'usage_estimated', 'INTEGER NOT NULL DEFAULT 0');
+    db.exec('PRAGMA user_version = 5');
+  }
+
+  /* v6：通道级「放行去元数据/保留地址」开关，默认关；只在用户显式打开时才放行 */
+  if (current < 6) {
+    addColumnIfMissing('providers', 'allow_metadata', 'INTEGER NOT NULL DEFAULT 0');
+    db.exec('PRAGMA user_version = 6');
   }
 }
 
