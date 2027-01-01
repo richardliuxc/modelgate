@@ -84,6 +84,7 @@ function providerCard(p) {
         <span>延迟 <b style="color:var(--text-2)" class="tnum">${p.last_latency ? fmtMs(p.last_latency) : '—'}</b></span>
         <span>检测 <b style="color:var(--text-2)">${p.last_checked ? timeAgo(p.last_checked) : '—'}</b></span>
         <span>Key <b class="mono" style="color:var(--text-2)">${p.has_key ? esc(p.key_masked) : '未填'}</b></span>
+        ${p.protocol === 'dashscope-image' ? '<span class="tag" title="图像请求会翻译成百炼原生多模态端点">百炼原生图像</span>' : ''}
       </div>
       <div class="balance-line" title="${esc(p.balance_note || '')}">
         <span class="balance-label">${icon('wallet')}上游余额</span>
@@ -210,6 +211,7 @@ function openEditor(provider, ctx, preset = null) {
     enabled: 1,
     note: '',
     allow_metadata: 0,
+    protocol: 'openai',
   };
   drawer({
     title: isEdit ? '编辑通道' : '添加上游通道',
@@ -242,6 +244,14 @@ function openEditor(provider, ctx, preset = null) {
           <label>Base URL</label>
           <input class="input mono" name="base_url" placeholder="https://api.deepseek.com/v1" value="${esc(p.base_url)}" />
           <div class="hint">填到版本号为止（如 <span class="code">…/v1</span>、<span class="code">…/api/v3</span>）。网关会自己接上 <span class="code">/chat/completions</span>、<span class="code">/images/generations</span>、<span class="code">/models</span>。</div>
+        </div>
+        <div class="field full">
+          <label>上游协议</label>
+          <select class="select" name="protocol">
+            <option value="openai" ${p.protocol !== 'dashscope-image' ? 'selected' : ''}>OpenAI 兼容（默认）</option>
+            <option value="dashscope-image" ${p.protocol === 'dashscope-image' ? 'selected' : ''}>阿里百炼原生图像（Qwen-Image）</option>
+          </select>
+          <div class="hint">百炼的 Qwen-Image 没有 OpenAI 兼容的图像接口（兼容模式会 404）。选它之后，调用方照旧打 <span class="code">/v1/images/generations</span>，网关负责翻译成百炼原生多模态请求再翻译回来。</div>
         </div>
         <div class="field full">
           <label>上游 API Key</label>
@@ -359,6 +369,7 @@ function openEditor(provider, ctx, preset = null) {
           enabled: panel.querySelector('[name=enabled]').checked,
           note: panel.querySelector('[name=note]').value.trim(),
           allow_metadata: panel.querySelector('[name=allow_metadata]').checked,
+          protocol: panel.querySelector('[name=protocol]').value,
         };
         if (isEdit && panel.querySelector('[name=balance_amount]')) {
           body.balance_amount = panel.querySelector('[name=balance_amount]').value.trim();

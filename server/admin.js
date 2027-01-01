@@ -50,6 +50,14 @@ export function normalizeBase(url) {
   return base;
 }
 
+/* 上游协议：默认 OpenAI 兼容；dashscope-image 表示图像要走百炼原生多模态端点 */
+export const PROTOCOLS = new Set(['openai', 'dashscope-image']);
+
+function normalizeProtocol(value) {
+  const v = String(value || '').trim();
+  return PROTOCOLS.has(v) ? v : 'openai';
+}
+
 export function resolveUrl(baseUrl, suffix) {
   const base = normalizeBase(baseUrl);
   const suffixClean = String(suffix || '').replace(/^\/+/, '');
@@ -297,8 +305,8 @@ export function registerAdmin(router) {
     const id = shortId('p_');
     const ts = Date.now();
     q.run(
-      `INSERT INTO providers (id, name, kind, base_url, api_key_enc, auth_style, auth_header, extra_headers, timeout_ms, enabled, note, allow_metadata, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO providers (id, name, kind, base_url, api_key_enc, auth_style, auth_header, extra_headers, timeout_ms, enabled, note, allow_metadata, protocol, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       name,
       body.kind,
@@ -311,6 +319,7 @@ export function registerAdmin(router) {
       body.enabled === false ? 0 : 1,
       String(body.note || ''),
       body.allow_metadata ? 1 : 0,
+      normalizeProtocol(body.protocol),
       ts,
       ts,
     );
@@ -346,6 +355,7 @@ export function registerAdmin(router) {
     }
     if (body.note !== undefined) assign('note', String(body.note));
     if (body.allow_metadata !== undefined) assign('allow_metadata', body.allow_metadata ? 1 : 0);
+    if (body.protocol !== undefined) assign('protocol', normalizeProtocol(body.protocol));
     if (body.base_url !== undefined || (body.api_key !== undefined && body.api_key !== '')) {
       /* 换了地址或 Key，之前的「查不了余额」结论作废，界面把「查余额」按钮放回来 */
       assign('balance_unsupported', 0);

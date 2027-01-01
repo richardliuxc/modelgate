@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "modelgate-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "tauri",
  "tauri-build",

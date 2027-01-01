@@ -116,7 +116,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_ts ON media_tasks(ts DESC);
 
 /* ---------- 版本化迁移：新用户建库即最新，老用户按 version 逐步升级 ---------- */
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 function tableColumns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -198,6 +198,13 @@ function migrate() {
     addColumnIfMissing('api_keys', 'quota_amount', 'REAL NOT NULL DEFAULT 0');
     addColumnIfMissing('api_keys', 'used_amount', 'REAL NOT NULL DEFAULT 0');
     db.exec('PRAGMA user_version = 7');
+  }
+
+  /* v8：0.2.4 —— 通道可以声明「上游原生协议」，比如百炼的 Qwen-Image 只走原生多模态端点，
+     OpenAI 的 /images/generations 在它那里根本不存在，得由网关做一次请求/响应翻译 */
+  if (current < 8) {
+    addColumnIfMissing('providers', 'protocol', "TEXT NOT NULL DEFAULT 'openai'");
+    db.exec('PRAGMA user_version = 8');
   }
 }
 

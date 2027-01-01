@@ -114,7 +114,7 @@ function findModel(name) {
     q.get(
       `SELECT m.*, p.name AS provider_name, p.base_url, p.api_key_enc, p.auth_style, p.auth_header,
               p.extra_headers, p.timeout_ms, p.enabled AS provider_enabled, p.id AS provider_id,
-              p.allow_metadata
+              p.allow_metadata, p.protocol
          FROM models m JOIN providers p ON p.id = m.provider_id
         WHERE (m.alias = ? OR m.upstream_name = ?)`,
       name,
@@ -148,6 +148,7 @@ export function candidatesFor(model) {
       timeout_ms: model.timeout_ms,
       provider_enabled: model.provider_enabled,
       allow_metadata: model.allow_metadata,
+      protocol: model.protocol,
       upstream_name: model.upstream_name,
       role: 'primary',
     },
@@ -168,11 +169,71 @@ export function candidatesFor(model) {
       timeout_ms: p.timeout_ms,
       provider_enabled: p.enabled,
       allow_metadata: p.allow_metadata,
+      protocol: p.protocol,
       upstream_name: entry.upstream_name || model.upstream_name,
       role: 'backup',
     });
   }
   return chain;
+}
+
+/* ---------- 上游原生协议：百炼 Qwen-Image ---------- */
+
+/* 百炼的文生图不在 OpenAI 兼容层里：兼容模式 /images/generations 对它直接 404，
+   必须打原生多模态端点，由网关把 OpenAI 请求翻译过去、再把结果翻译回来 */
+function dashscopeImageUrl(baseUrl) {
+  try {
+    return `${new URL(baseUrl).origin}/api/v1/services/aigc/multimodal-generation/generation`;
+  } catch {
+    return '';
+  }
+}
+
+function dashscopeImageBody(payload, upstreamName) {
+  const text = String(payload.prompt ?? payload.input?.prompt ?? '').trim();
+  const content = [{ text }];
+  /* 参考图：OpenAI 用 image / image2 / image3 数组，百炼是 content 里并列的 image 项 */
+  const refs = [payload.image, payload.image2, payload.image3]
+    .flatMap((v) => (Array.isArray(v) ? v : [v]))
+    .filter((v) => typeof v === 'string' && v.trim());
+  for (const ref of refs) content.push({ image: ref });
+
+  const params = {};
+  if (payload.size) params.size = String(payload.size).replace(/[x×]/g, '*');
+  if (payload.n) params.n = Number(payload.n) || 1;
+  if (payload.negative_prompt) params.negative_prompt = String(payload.negative_prompt);
+  if (payload.seed !== undefined) params.seed = Number(payload.seed);
+  if (payload.prompt_extend !== undefined) params.prompt_extend = Boolean(payload.prompt_extend);
+  if (payload.watermark !== undefined) params.watermark = Boolean(payload.watermark);
+
+  return {
+    model: upstreamName,
+    input: { messages: [{ role: 'user', content }] },
+    parameters: params,
+  };
+}
+
+/* 把百炼的返回翻成 OpenAI 图像格式；异步任务（task_id）原样交代清楚，别假装有图 */
+function dashscopeImageToOpenAI(json) {
+  const output = json?.output || {};
+  if (output.task_id) {
+    return {
+      created: Math.floor(Date.now() / 1000),
+      object: 'image.generation.task',
+      task_id: output.task_id,
+      status: output.task_status || 'PENDING',
+      data: [],
+      note: '这是百炼的异步任务模型：结果为 task_id，需要到上游 /api/v1/tasks/{task_id} 轮询取图',
+    };
+  }
+  const items = [];
+  for (const choice of output.choices || []) {
+    for (const part of choice?.message?.content || []) {
+      if (part && part.type === 'image' && part.image) items.push({ url: part.image });
+    }
+  }
+  if (!items.length) return null;
+  return { created: Math.floor(Date.now() / 1000), data: items };
 }
 
 /* 这些状态说明「这台上游现在指望不上」，而不是「请求本身写错了」：值得换备用再试一次 */
@@ -427,6 +488,7 @@ export function registerGateway(router) {
     let provider = null;
     let upstream = null;
     let url = '';
+    let nativeImageHit = false;
     let lastError = null;
     const attempts = [];
 
@@ -441,9 +503,10 @@ export function registerGateway(router) {
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), cand.timeout_ms || 120000);
-      const bodyBuf = Buffer.from(JSON.stringify({ ...payload, model: cand.upstream_name }));
+      const nativeImage = cand.protocol === 'dashscope-image' && /(^|\/)images\/generations$/.test(suffix);
+      const bodyBuf = Buffer.from(JSON.stringify(nativeImage ? dashscopeImageBody(payload, cand.upstream_name) : { ...payload, model: cand.upstream_name }));
       try {
-        const resp = await fetch(target, {
+        const resp = await fetch(nativeImage ? dashscopeImageUrl(cand.base_url) : target, {
           method: req.method,
           headers: upstreamHeaders(cand, { Accept: req.headers.accept || 'application/json' }),
           body: bodyBuf,
@@ -465,7 +528,8 @@ export function registerGateway(router) {
         }
         provider = cand;
         upstream = resp;
-        url = target;
+        url = nativeImage ? dashscopeImageUrl(cand.base_url) : target;
+        nativeImageHit = nativeImage;
         break;
       } catch (err) {
         clearTimeout(timer);
@@ -532,6 +596,15 @@ export function registerGateway(router) {
       let usage = { prompt: 0, completion: 0, total: 0, estimated: true };
       try {
         const json = JSON.parse(text);
+        /* 走的是百炼原生图像协议：先把返回翻成 OpenAI 图像格式，后面的转存/留档才有 data 可用 */
+        if (nativeImageHit) {
+          const converted = dashscopeImageToOpenAI(json);
+          if (converted) {
+            for (const k of Object.keys(json)) delete json[k];
+            Object.assign(json, converted);
+            text = JSON.stringify(json);
+          }
+        }
         if (json.usage) {
           usage = {
             prompt: Number(json.usage.prompt_tokens || json.usage.input_tokens || 0),
@@ -557,6 +630,7 @@ export function registerGateway(router) {
           }
           text = JSON.stringify(json);
         }
+        if (nativeImageHit) text = JSON.stringify(json);
         /* 图像 / 视频：产物和异步任务都留一条档，任务页能直接看到图和片 */
         recordMediaTask({ model, provider, suffix, json, prompt: payload.prompt, keyName: auth.key.name, started });
       } catch {
