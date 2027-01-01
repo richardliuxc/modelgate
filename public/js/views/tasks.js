@@ -54,31 +54,49 @@ function openLightbox(items, start) {
     return `<div class="lb-stage"><img class="lb-image" src="${esc(url)}" alt="产物" style="transform:scale(${zoom})" /></div>`;
   };
 
+  /* 底部两层：第一行元数据单行铺开（以前挤在窄列里被压成竖排），第二行操作按钮 */
   const renderFoot = () => {
     const t = items[index];
-    const url = productUrlOf(t);
     const isVideo = t.kind === 'video';
-    return `<span class="left small muted">${esc(t.model)} · ${esc(t.provider_name)} · ${fmtTime(t.ts)}${t.stored_url ? ' · 已转存对象存储' : ''}</span>
-      ${items.length > 1 ? `<button class="btn" data-lb-prev ${index === 0 ? 'disabled' : ''}>${icon('chevron')}上一张</button>
-      <button class="btn" data-lb-next ${index === items.length - 1 ? 'disabled' : ''}>下一张${icon('chevron')}</button>` : ''}
-      ${isVideo ? '' : `<button class="btn" data-lb-zoom-out>缩小</button><button class="btn" data-lb-zoom-in>放大</button>`}
-      <button class="btn" data-lb-copy>${icon('copy')}复制链接</button>
-      <button class="btn" data-lb-external>${icon('external')}浏览器打开</button>
-      <button class="btn primary" data-lb-download>${icon('download')}下载</button>`;
+    const meta = [t.model, t.provider_name, fmtTime(t.ts), t.stored_url ? '已转存对象存储' : '']
+      .filter(Boolean)
+      .join(' · ');
+    const multi = items.length > 1;
+    return `<div class="lb-foot">
+      <div class="lb-meta" title="${esc(meta)}">${esc(meta)}</div>
+      <div class="lb-actions">
+        ${multi ? `<button class="btn" data-lb-prev title="上一张（←）" aria-label="上一张" ${index === 0 ? 'disabled' : ''}>${icon('chevron-left')}上一张</button>
+        <button class="btn" data-lb-next title="下一张（→）" aria-label="下一张" ${index === items.length - 1 ? 'disabled' : ''}>下一张${icon('chevron-right')}</button>` : ''}
+        ${isVideo ? '' : `<span class="lb-zoom-wrap">
+          <button class="icon-btn" data-lb-zoom-out title="缩小（也可用滚轮）" aria-label="缩小">${icon('zoom-out')}</button>
+          <span class="lb-zoom" data-lb-zoom>100%</span>
+          <button class="icon-btn" data-lb-zoom-in title="放大（也可用滚轮）" aria-label="放大">${icon('zoom-in')}</button>
+        </span>`}
+        <button class="btn" data-lb-copy title="复制这张产物的对外链接">${icon('copy')}复制链接</button>
+        <button class="btn" data-lb-external title="用系统浏览器打开原图">${icon('external')}浏览器打开</button>
+        <button class="btn primary" data-lb-download title="保存到本机">${icon('download')}下载</button>
+      </div>
+      <div class="lb-hint">${multi ? '← / → 切换图片 · ' : ''}Esc 关闭${isVideo ? '' : ' · 滚轮缩放'}</div>
+    </div>`;
   };
 
   const close = modal({
-    title: '产物预览',
-    sub: `${index + 1} / ${items.length}`,
+    title: items.length > 1 ? `产物预览 · ${index + 1}/${items.length}` : '产物预览',
+    sub: '',
     wide: true,
     body: renderBody(),
     foot: renderFoot(),
     onMount(panel) {
+      /* 灯箱自己一套底部布局：两层堆叠，遮罩加深 */
+      panel.querySelector('.modal-foot')?.classList.add('lb-wrap');
+      panel.closest('.overlay')?.classList.add('lb-overlay');
       const stage = panel.querySelector('.lb-stage');
       const image = panel.querySelector('.lb-image');
+      const zoomLabel = panel.querySelector('[data-lb-zoom]');
       const applyZoom = (next) => {
         zoom = Math.min(4, Math.max(0.25, next));
         if (image) image.style.transform = `scale(${zoom})`;
+        if (zoomLabel) zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
       };
       stage.addEventListener('wheel', (e) => {
         if (!image) return;
@@ -87,7 +105,20 @@ function openLightbox(items, start) {
       }, { passive: false });
       panel.querySelector('[data-lb-zoom-in]')?.addEventListener('click', () => applyZoom(zoom + 0.25));
       panel.querySelector('[data-lb-zoom-out]')?.addEventListener('click', () => applyZoom(zoom - 0.25));
-      panel.querySelector('[data-lb-copy]')?.addEventListener('click', () => copyText(productUrlOf(items[index]), '产物外链已复制'));
+      /* 复制给行内反馈，不只看 toast */
+      const copyBtn = panel.querySelector('[data-lb-copy]');
+      copyBtn?.addEventListener('click', async () => {
+        const ok = await copyText(productUrlOf(items[index]), '产物外链已复制');
+        if (!ok || !copyBtn.isConnected) return;
+        const original = copyBtn.innerHTML;
+        copyBtn.innerHTML = `${icon('check')}已复制`;
+        copyBtn.classList.add('done');
+        setTimeout(() => {
+          if (!copyBtn.isConnected) return;
+          copyBtn.innerHTML = original;
+          copyBtn.classList.remove('done');
+        }, 1400);
+      });
       panel.querySelector('[data-lb-external]')?.addEventListener('click', () => openExternal(productUrlOf(items[index])));
       panel.querySelector('[data-lb-download]')?.addEventListener('click', (e) => downloadTask(items[index].id, e.currentTarget));
       panel.querySelector('[data-lb-prev]')?.addEventListener('click', () => {
