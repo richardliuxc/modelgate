@@ -8,6 +8,7 @@ import { fetchBalance } from './balance.js';
 import { checkForUpdate } from './update.js';
 import { autostartStatus, setAutostart } from './autostart.js';
 import { clearKeyCache } from './key-cache.js';
+import { dashscopeImageUrl, dashscopeImageBody, dashscopeImageToOpenAI, isNativeImage, upstreamErrorText } from './protocol.js';
 import { VERSION } from './config.js';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
@@ -709,7 +710,7 @@ export function registerAdmin(router) {
   const modelWithProvider = (alias) =>
     q.get(
       `SELECT m.*, p.name AS provider_name, p.base_url, p.api_key_enc, p.auth_style, p.auth_header,
-              p.extra_headers, p.timeout_ms, p.enabled AS provider_enabled, p.id AS provider_id
+              p.extra_headers, p.timeout_ms, p.enabled AS provider_enabled, p.id AS provider_id, p.protocol
          FROM models m JOIN providers p ON p.id = m.provider_id
         WHERE (m.alias = ? OR m.upstream_name = ?)`,
       String(alias || ''),
@@ -781,7 +782,7 @@ export function registerAdmin(router) {
     if (!upstream.ok) {
       const text = await upstream.text().catch(() => '');
       playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'chat', status: upstream.status, latency_ms: Date.now() - started, error: text, detail: sanitizePath(url) });
-      return fail(res, upstream.status, `上游返回 ${upstream.status}：${text.slice(0, 400)}`);
+      return fail(res, upstream.status, `上游返回 ${upstream.status}：${upstreamErrorText(upstream.status, text).slice(0, 400)}`);
     }
     if (!stream) {
       const text = await upstream.text();
@@ -867,14 +868,18 @@ export function registerAdmin(router) {
     if (!prompt) return fail(res, 400, '请填写提示词');
     const payload = { model: model.upstream_name, prompt, n: 1 };
     if (body.size) payload.size = String(body.size);
-    const url = resolveUrl(model.base_url, 'images/generations');
+    /* 百炼图像要走它自己的原生端点：调试台必须和网关代理用同一套翻译，
+       否则会出现「客户端能出图、这里一点就 404」 */
+    const nativeImage = isNativeImage(model.protocol, 'images/generations');
+    const url = nativeImage ? dashscopeImageUrl(model.base_url) : resolveUrl(model.base_url, 'images/generations');
+    const sentPayload = nativeImage ? dashscopeImageBody(payload, model.upstream_name) : payload;
     const started = Date.now();
     let upstream;
     try {
       upstream = await fetch(url, {
         method: 'POST',
         headers: authHeaders(model),
-        body: JSON.stringify(payload),
+        body: JSON.stringify(sentPayload),
         signal: AbortSignal.timeout(Math.min(model.timeout_ms || 120000, 300000)),
       });
     } catch (err) {
@@ -890,7 +895,12 @@ export function registerAdmin(router) {
     }
     if (!upstream.ok) {
       playgroundLog({ provider_id: model.provider_id, provider_name: model.provider_name, model: model.alias, kind: 'image', status: upstream.status, latency_ms: Date.now() - started, error: text, detail: sanitizePath(url) });
-      return fail(res, upstream.status, `上游返回 ${upstream.status}：${text.slice(0, 400)}`);
+      return fail(res, upstream.status, `上游返回 ${upstream.status}：${upstreamErrorText(upstream.status, text).slice(0, 400)}`);
+    }
+    /* 原生协议的返回是百炼自己的结构，先翻成 OpenAI 图像格式，后面取图与留档才统一 */
+    if (nativeImage && json) json = dashscopeImageToOpenAI(json) || json;
+    if (nativeImage && !json) {
+      return fail(res, 502, '上游返回的内容无法解析成图片地址，详情见「请求日志」');
     }
     const mediaUrl = pickMediaUrl(json);
     const urls = Array.isArray(json?.data)
@@ -911,7 +921,7 @@ export function registerAdmin(router) {
       latency_ms: Date.now() - started,
       prompt,
       error: mediaUrl ? '' : '上游没有返回可用的图片地址',
-      meta: { suffix: 'images/generations' },
+      meta: { suffix: 'images/generations', protocol: nativeImage ? 'dashscope-image' : 'openai' },
     });
     playgroundLog({
       provider_id: model.provider_id,
