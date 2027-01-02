@@ -34,6 +34,19 @@ done
 
 SIGN_ID="${MODELGATE_SIGN_ID:-Developer ID Application: Xiaochun Liu (56Y7EV57Z5)}"
 NOTARY_PROFILE="${MODELGATE_NOTARY_PROFILE:-framecut-notary}"
+# 公证凭据两种来源：钥匙串里的 notarytool profile（默认），或 App Store Connect API Key。
+# 后者在无人值守环境里更可靠（进程没有钥匙串交互权限时 profile 会读不到）：
+# 把 NOTARY_KEY / NOTARY_KEY_ID / NOTARY_ISSUER 写进 ~/.appstoreconnect/notary.env 即可自动启用。
+NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+NOTARY_CRED="profile ${NOTARY_PROFILE}"
+NOTARY_ENV_FILE="$HOME/.appstoreconnect/notary.env"
+if [[ -f "$NOTARY_ENV_FILE" ]]; then
+  set -a; . "$NOTARY_ENV_FILE"; set +a
+fi
+if [[ -n "${NOTARY_KEY:-}" && -f "${NOTARY_KEY:-}" ]]; then
+  NOTARY_ARGS=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
+  NOTARY_CRED="API Key ${NOTARY_KEY_ID}"
+fi
 [[ -z "$NODE_BIN" ]] && NODE_BIN="$(command -v node || true)"
 [[ -x "$NODE_BIN" ]] || { echo "找不到 node，可用 --node 指定"; exit 1; }
 export PATH="$(dirname "$NODE_BIN"):$PATH"
@@ -166,12 +179,12 @@ fi
 hdiutil create -volname "ModelGate ${VERSION}" -srcfolder "$DMG_SRC" -ov -format UDZO -quiet "$ROOT/build/ModelGate.dmg"
 
 if [[ "$SIGN" == "1" ]]; then
-  echo "==> 签名 dmg 并提交公证（profile: ${NOTARY_PROFILE}）"
+  echo "==> 签名 dmg 并提交公证（凭据：${NOTARY_CRED}）"
   codesign --force --timestamp --sign "$SIGN_ID" "$ROOT/build/ModelGate.dmg"
   NOTARY_LOG="$STAGE/notary.log"
   if ! xcrun notarytool submit "$ROOT/build/ModelGate.dmg" \
-        --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$NOTARY_LOG" | sed 's/^/    /'; then
-    echo "!! notarytool 提交失败，检查凭据：xcrun notarytool history --keychain-profile $NOTARY_PROFILE"
+        "${NOTARY_ARGS[@]}" --wait 2>&1 | tee "$NOTARY_LOG" | sed 's/^/    /'; then
+    echo "!! notarytool 提交失败，检查凭据：xcrun notarytool history ${NOTARY_ARGS[*]}"
     exit 1
   fi
   if ! grep -q "status: Accepted" "$NOTARY_LOG"; then
