@@ -325,16 +325,59 @@ function addUsage(key, total, cost = 0) {
   }
 }
 
-/* 从 SSE 文本里抠 usage */
+/* 从文本里抠 usage：按花括号配对取完整对象，兼容 chat（prompt/completion_tokens）与 responses（input/output_tokens）两套字段名 */
 function scanUsage(text) {
-  const matches = [...text.matchAll(/"usage"\s*:\s*\{[^}]*\}/g)];
-  if (!matches.length) return null;
-  const raw = matches[matches.length - 1][0];
-  const pick = (field) => Number((new RegExp(`"${field}"\\s*:\\s*(\\d+)`).exec(raw) || [])[1] || 0);
-  const prompt = pick('prompt_tokens');
-  const completion = pick('completion_tokens');
-  const total = pick('total_tokens') || prompt + completion;
-  return { prompt, completion, total };
+  let from = text.length;
+  /* 从尾部往回找，最多回看 24 处 "usage"，半截 JSON 就继续往前 */
+  for (let tries = 0; tries < 24; tries += 1) {
+    const at = text.lastIndexOf('"usage"', from - 1);
+    if (at < 0) return null;
+    from = at;
+    const colon = text.indexOf(':', at + 7);
+    if (colon < 0) continue;
+    const start = text.indexOf('{', colon);
+    if (start < 0) continue;
+    let depth = 0;
+    let end = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (ch === '"') {
+        /* 跳过字符串内容，别把字符串里的花括号算进层级 */
+        let j = i + 1;
+        while (j < text.length) {
+          if (text[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (text[j] === '"') break;
+          j += 1;
+        }
+        i = j;
+        continue;
+      }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0) continue;
+    try {
+      const obj = JSON.parse(text.slice(start, end));
+      const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+      const prompt = num(obj.prompt_tokens ?? obj.input_tokens);
+      const completion = num(obj.completion_tokens ?? obj.output_tokens);
+      const total = num(obj.total_tokens) || prompt + completion;
+      /* 全 0 视为没读到，返回 null 让调用方按「估算」记，别把 0 当成真实值 */
+      if (total > 0) return { prompt, completion, total };
+    } catch {
+      /* 半截 JSON，继续往前找 */
+    }
+  }
+  return null;
 }
 
 const KIND_ENTRY = {
@@ -548,13 +591,11 @@ export function registerGateway(router) {
           }
         }
         if (json.usage) {
-          usage = {
-            prompt: Number(json.usage.prompt_tokens || json.usage.input_tokens || 0),
-            completion: Number(json.usage.completion_tokens || json.usage.output_tokens || 0),
-            total: Number(json.usage.total_tokens || 0),
-            estimated: false,
-          };
-          if (!usage.total) usage.total = usage.prompt + usage.completion;
+          const prompt = Number(json.usage.prompt_tokens || json.usage.input_tokens || 0);
+          const completion = Number(json.usage.completion_tokens || json.usage.output_tokens || 0);
+          const total = Number(json.usage.total_tokens || 0) || prompt + completion;
+          /* 上游给了 usage 但全是 0（部分协议的流式/异步回包），仍按估算记，别显示成真实 0 */
+          usage = { prompt, completion, total, estimated: total <= 0 };
         }
         const oss = getOss();
         if (oss.enabled && oss.auto_transfer && Array.isArray(json.data)) {
